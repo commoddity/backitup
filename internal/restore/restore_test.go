@@ -91,21 +91,31 @@ func TestPlanRestoreDetectsChangedDump(t *testing.T) {
 
 func TestExecuteRefusesLiveWithoutTargetDB(t *testing.T) {
 	dir, cfg := snapshotWithTargets(t)
-	err := Execute(nil, cfg, nil, dir, Options{}, os.Stdout)
+	err := Execute(context.Background(), cfg, nil, dir, Options{}, os.Stdout)
 	if err == nil {
 		t.Fatal("expected a refusal without --target-db")
 	}
 }
 
 func TestRestoreIntoRefusesLiveDatabase(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("POSTGRES_PASSWORD=pw\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cfg := &config.Config{
 		Project: "demo",
-		Compose: config.Compose{Dir: ".", File: "compose.yaml", EnvFile: ".env", DBService: "db", PostgresUser: "u"},
+		Compose: config.Compose{Dir: dir, File: "compose.yaml", EnvFile: filepath.Join(dir, ".env"), DBService: "db", PostgresUser: "u", PasswordEnv: "POSTGRES_PASSWORD"},
 		Targets: []config.Target{{Name: "app", Database: "appdb"}},
 	}
 	client := docker.New(&noopRunner{}, cfg)
 	if err := client.RestoreInto(context.Background(), "appdb", strings.NewReader("")); err == nil {
 		t.Fatal("expected the live database name to be refused")
+	}
+	if err := client.RestoreInto(context.Background(), "AppDb", strings.NewReader("")); err == nil {
+		t.Fatal("expected a case-insensitive live database refusal")
+	}
+	if err := client.RestoreInto(context.Background(), "postgres", strings.NewReader("")); err == nil {
+		t.Fatal("expected the postgres database to be refused")
 	}
 	if err := client.RestoreInto(context.Background(), "scratch_db", strings.NewReader("")); err != nil {
 		t.Fatalf("scratch database refused: %v", err)

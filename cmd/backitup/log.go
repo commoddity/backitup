@@ -21,7 +21,7 @@ type LogWriter struct {
 
 // NewLogWriter opens path for appending and mirrors every line to stdout.
 func NewLogWriter(path string, stdout io.Writer) (*LogWriter, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return nil, fmt.Errorf("create log dir: %w", err)
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)

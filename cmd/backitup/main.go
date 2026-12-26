@@ -76,7 +76,7 @@ Usage:
   backitup backup  --config PATH [--targets a,b] [--skip-verify] [--skip-bundle] [--skip-prune]
   backitup verify  --config PATH [SNAPSHOT|--snapshot DIR] [--keep-container]
   backitup restore --config PATH --snapshot DIR [--targets a,b] [--bundle]
-                   [--target-db NAME] [--apply] [--apply-config] [--bundle-dest DIR]
+                   [--target-db NAME] [--apply-config] [--bundle-dest DIR]
   backitup prune   --config PATH [--dry-run]
   backitup list    --config PATH
   backitup status  --config PATH
@@ -158,7 +158,12 @@ func runBackup(ctx context.Context, args []string, stdout, stderr io.Writer) err
 			return err
 		}
 		run.Verify = &status.Verify{Status: string(vr.Status), Passes: vr.Passes, Failures: vr.Failures, Messages: vr.Messages}
-		recordVerify(c.cfg, result.Dir, vr)
+		if err := recordVerify(c.cfg, result.Dir, vr); err != nil {
+			run.FinishedAt = time.Now().UTC()
+			run.Message = "record verify: " + err.Error()
+			_ = st.Write(status.Report{ToolVersion: Version, LastRun: run})
+			return err
+		}
 		if !vr.OK() {
 			run.FinishedAt = time.Now().UTC()
 			run.Message = "verify failed"
@@ -169,11 +174,23 @@ func runBackup(ctx context.Context, args []string, stdout, stderr io.Writer) err
 
 	if !*skipPrune {
 		if err := pruneSnapshots(c.cfg, false, c.log); err != nil {
-			fmt.Fprintf(c.log, "prune: %v\n", err)
+			run.FinishedAt = time.Now().UTC()
+			run.Message = "prune: " + err.Error()
+			_ = st.Write(status.Report{ToolVersion: Version, LastRun: run})
+			return err
 		}
 	}
 
 	run.FinishedAt = time.Now().UTC()
+	if *skipVerify {
+		run.Result = "unverified"
+		run.Message = "verify skipped"
+		if err := st.Write(status.Report{ToolVersion: Version, LastRun: run}); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "snapshot %s unverified\n", run.SnapshotID)
+		return nil
+	}
 	run.Result = "ok"
 	if err := st.Write(status.Report{ToolVersion: Version, LastRun: run}); err != nil {
 		return err
@@ -224,7 +241,11 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return err
 	}
 	run.Verify = &status.Verify{Status: string(vr.Status), Passes: vr.Passes, Failures: vr.Failures, Messages: vr.Messages}
-	recordVerify(c.cfg, dir, vr)
+	if err := recordVerify(c.cfg, dir, vr); err != nil {
+		run.Message = err.Error()
+		_ = st.Write(status.Report{ToolVersion: Version, LastRun: run})
+		return err
+	}
 	if !vr.OK() {
 		run.Message = "verify failed"
 		_ = st.Write(status.Report{ToolVersion: Version, LastRun: run})
@@ -245,8 +266,7 @@ func runRestore(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	snapshot := fs.String("snapshot", "", "snapshot directory")
 	targets := fs.String("targets", "", "comma-separated target names (default: all)")
 	bundle := fs.Bool("bundle", false, "restore the file bundle")
-	targetDB := fs.String("target-db", "", "restore into this database instead of the live one")
-	apply := fs.Bool("apply", false, "allow writing into live databases")
+	targetDB := fs.String("target-db", "", "restore into this scratch database; with multiple targets each database is NAME_target")
 	applyConfig := fs.Bool("apply-config", false, "write the bundle over the live stack directory")
 	bundleDest := fs.String("bundle-dest", "", "directory for the extracted bundle")
 	dryRun := fs.Bool("dry-run", false, "print the plan and stop")
@@ -270,7 +290,6 @@ func runRestore(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		Targets:     splitList(*targets),
 		Bundle:      *bundle,
 		TargetDB:    *targetDB,
-		Apply:       *apply,
 		ApplyConfig: *applyConfig,
 		BundleDest:  *bundleDest,
 	}
@@ -384,6 +403,9 @@ func pruneSnapshots(cfg *config.Config, dryRun bool, log io.Writer) error {
 			fmt.Fprintf(log, "would prune %s\n", id)
 			continue
 		}
+		if !config.ValidSnapshotID(id) {
+			return fmt.Errorf("prune %s: not a snapshot id", id)
+		}
 		if err := os.RemoveAll(filepath.Join(cfg.Storage.SnapshotsDir, id)); err != nil {
 			return fmt.Errorf("prune %s: %w", id, err)
 		}
@@ -405,7 +427,7 @@ func collectSnapshots(cfg *config.Config) ([]retention.Snapshot, error) {
 	}
 	var snaps []retention.Snapshot
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || !config.ValidSnapshotID(e.Name()) {
 			continue
 		}
 		dir := filepath.Join(cfg.Storage.SnapshotsDir, e.Name())
@@ -422,10 +444,10 @@ func collectSnapshots(cfg *config.Config) ([]retention.Snapshot, error) {
 	return snaps, nil
 }
 
-func recordVerify(cfg *config.Config, dir string, vr verify.Result) {
+func recordVerify(cfg *config.Config, dir string, vr verify.Result) error {
 	m, err := manifest.Read(dir)
 	if err != nil {
-		return
+		return err
 	}
 	m.Verify = &manifest.Verify{
 		Status:    vr.Status,
@@ -437,7 +459,7 @@ func recordVerify(cfg *config.Config, dir string, vr verify.Result) {
 		Messages:  vr.Messages,
 		Results:   vr.Targets,
 	}
-	_ = manifest.Write(dir, m)
+	return manifest.Write(dir, m)
 }
 
 func latestSnapshot(cfg *config.Config) (string, error) {
@@ -447,7 +469,7 @@ func latestSnapshot(cfg *config.Config) (string, error) {
 	}
 	var latest string
 	for _, e := range entries {
-		if e.IsDir() && e.Name() > latest {
+		if e.IsDir() && config.ValidSnapshotID(e.Name()) && e.Name() > latest {
 			latest = e.Name()
 		}
 	}

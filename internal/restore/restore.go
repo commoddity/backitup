@@ -7,10 +7,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/commoddity/backitup/internal/config"
 	"github.com/commoddity/backitup/internal/docker"
 	"github.com/commoddity/backitup/internal/manifest"
+	"github.com/commoddity/backitup/internal/safepath"
 )
 
 // Options controls one restore.
@@ -18,7 +20,6 @@ type Options struct {
 	Targets     []string
 	Bundle      bool
 	TargetDB    string
-	Apply       bool
 	ApplyConfig bool
 	BundleDest  string
 }
@@ -46,14 +47,12 @@ func PlanRestore(cfg *config.Config, snapshotDir string, opts Options) (Plan, er
 	if err != nil {
 		return plan, err
 	}
-	for _, e := range m.Targets {
-		if !selected(opts.Targets, e.Name) {
-			continue
-		}
+	selectedEntries := selectedTargets(m, opts.Targets)
+	for _, e := range selectedEntries {
 		if err := manifest.VerifyEntry(snapshotDir, e); err != nil {
 			return plan, err
 		}
-		db := opts.TargetDB
+		db := destinationDB(opts.TargetDB, e, len(selectedEntries))
 		if db == "" {
 			db = e.Database
 		}
@@ -84,10 +83,10 @@ func PlanRestore(cfg *config.Config, snapshotDir string, opts Options) (Plan, er
 	return plan, nil
 }
 
-// Execute performs a planned restore. Every target is restored into the
-// database named by opts.TargetDB; the tool never writes into a database that
-// a configured target names, so a live restore is always a scratch database
-// followed by an explicit operator swap.
+// Execute performs a planned restore. Every target is restored into a scratch
+// database derived from opts.TargetDB; the tool never writes into a database
+// that a configured target names, so a live restore is always a scratch
+// database followed by an explicit operator swap.
 func Execute(ctx context.Context, cfg *config.Config, client *docker.Client, snapshotDir string, opts Options, log io.Writer) error {
 	plan, err := PlanRestore(cfg, snapshotDir, opts)
 	if err != nil {
@@ -100,17 +99,26 @@ func Execute(ctx context.Context, cfg *config.Config, client *docker.Client, sna
 	if opts.TargetDB == "" {
 		return fmt.Errorf("refusing to restore into live databases: pass --target-db NAME to restore into a scratch database")
 	}
+	if err := client.CheckProject(ctx); err != nil {
+		return err
+	}
 
-	for _, e := range m.Targets {
-		if !selected(opts.Targets, e.Name) {
-			continue
+	selectedEntries := selectedTargets(m, opts.Targets)
+	for _, e := range selectedEntries {
+		db := destinationDB(opts.TargetDB, e, len(selectedEntries))
+		if cfg.IsLiveDatabase(db) {
+			return fmt.Errorf("refusing to restore into live database %q", db)
 		}
-		f, err := os.Open(filepath.Join(snapshotDir, e.File))
+		path, err := safepath.Join(snapshotDir, e.File)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(log, "restoring %s into %s\n", e.Name, opts.TargetDB)
-		err = client.RestoreInto(ctx, opts.TargetDB, f)
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(log, "restoring %s into %s\n", e.Name, db)
+		err = client.RestoreInto(ctx, db, f)
 		f.Close()
 		if err != nil {
 			return err
@@ -137,6 +145,31 @@ func Execute(ctx context.Context, cfg *config.Config, client *docker.Client, sna
 	return nil
 }
 
+func selectedTargets(m manifest.Manifest, names []string) []manifest.Entry {
+	var out []manifest.Entry
+	for _, e := range m.Targets {
+		if selected(names, e.Name) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func destinationDB(targetDB string, e manifest.Entry, selectedCount int) string {
+	if targetDB == "" {
+		return e.Database
+	}
+	if selectedCount <= 1 {
+		return targetDB
+	}
+	return targetDB + "_" + sanitize(e.Name)
+}
+
+func sanitize(name string) string {
+	repl := strings.NewReplacer("-", "_", ".", "_")
+	return repl.Replace(strings.ToLower(name))
+}
+
 func selected(names []string, target string) bool {
 	if len(names) == 0 {
 		return true
@@ -151,12 +184,21 @@ func selected(names []string, target string) bool {
 
 func extractBundle(snapshotDir string, b *manifest.Bundle, dest string) error {
 	for _, f := range b.Files {
-		src := filepath.Join(snapshotDir, f.Path)
+		src, err := safepath.Join(snapshotDir, f.Path)
+		if err != nil {
+			return err
+		}
+		if err := safepath.RefuseSymlink(src); err != nil {
+			return err
+		}
 		rel, err := filepath.Rel("config", f.Path)
 		if err != nil {
 			return err
 		}
-		out := filepath.Join(dest, rel)
+		out, err := safepath.Join(dest, rel)
+		if err != nil {
+			return err
+		}
 		if err := os.MkdirAll(filepath.Dir(out), 0o750); err != nil {
 			return err
 		}
@@ -180,6 +222,9 @@ func extractBundle(snapshotDir string, b *manifest.Bundle, dest string) error {
 		}
 		in.Close()
 		if err := fh.Close(); err != nil {
+			return err
+		}
+		if err := os.Chmod(out, mode); err != nil {
 			return err
 		}
 	}

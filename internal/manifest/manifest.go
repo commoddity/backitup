@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/commoddity/backitup/internal/safepath"
 )
 
 // FormatVersion is bumped when a field's meaning changes.
@@ -17,6 +19,8 @@ const FormatVersion = 1
 
 // FileName is the manifest's name inside a snapshot directory.
 const FileName = "manifest.json"
+
+const maxManifestBytes = 8 << 20
 
 // Status records the outcome of one snapshot or one verify run.
 type Status string
@@ -100,7 +104,15 @@ func Write(dir string, m Manifest) error {
 // Read loads a manifest from a snapshot directory.
 func Read(dir string) (Manifest, error) {
 	var m Manifest
-	raw, err := os.ReadFile(filepath.Join(dir, FileName))
+	path := filepath.Join(dir, FileName)
+	info, err := os.Stat(path)
+	if err != nil {
+		return m, fmt.Errorf("read manifest: %w", err)
+	}
+	if info.Size() > maxManifestBytes {
+		return m, fmt.Errorf("manifest is larger than %d bytes", maxManifestBytes)
+	}
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return m, fmt.Errorf("read manifest: %w", err)
 	}
@@ -130,7 +142,11 @@ func Checksum(path string) (string, int64, error) {
 
 // VerifyEntry checks that an entry's file still matches its recorded checksum.
 func VerifyEntry(dir string, e Entry) error {
-	sum, size, err := Checksum(filepath.Join(dir, e.File))
+	path, err := safepath.Join(dir, e.File)
+	if err != nil {
+		return err
+	}
+	sum, size, err := Checksum(path)
 	if err != nil {
 		return err
 	}
@@ -149,7 +165,11 @@ func VerifyBundle(dir string, b *Bundle) error {
 		return nil
 	}
 	for _, f := range b.Files {
-		sum, size, err := Checksum(filepath.Join(dir, f.Path))
+		path, err := safepath.Join(dir, f.Path)
+		if err != nil {
+			return err
+		}
+		sum, size, err := Checksum(path)
 		if err != nil {
 			return err
 		}
@@ -161,7 +181,7 @@ func VerifyBundle(dir string, b *Bundle) error {
 }
 
 func writeAtomic(path string, data []byte, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return fmt.Errorf("create %s: %w", filepath.Dir(path), err)
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")

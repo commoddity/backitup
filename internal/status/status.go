@@ -66,7 +66,7 @@ func (s *Store) Write(r Report) error {
 		return fmt.Errorf("marshal status: %w", err)
 	}
 	raw = append(raw, '\n')
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o750); err != nil {
 		return fmt.Errorf("create status dir: %w", err)
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(s.path), ".status.*")
@@ -86,7 +86,7 @@ func (s *Store) Write(r Report) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close status: %w", err)
 	}
-	if err := os.Chmod(name, 0o644); err != nil {
+	if err := os.Chmod(name, 0o600); err != nil {
 		return fmt.Errorf("chmod status: %w", err)
 	}
 	if err := os.Rename(name, s.path); err != nil {

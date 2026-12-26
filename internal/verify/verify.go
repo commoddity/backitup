@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/commoddity/backitup/internal/config"
 	"github.com/commoddity/backitup/internal/docker"
 	"github.com/commoddity/backitup/internal/manifest"
+	"github.com/commoddity/backitup/internal/safepath"
 )
 
 // Options controls one verify run.
@@ -33,7 +33,7 @@ type Result struct {
 }
 
 // OK reports whether every check passed.
-func (r Result) OK() bool { return r.Failures == 0 }
+func (r Result) OK() bool { return r.Failures == 0 && r.Status == manifest.StatusOK }
 
 // Run checks the snapshot's integrity, then restores every target into a fresh
 // container and queries it. The container is always removed.
@@ -41,6 +41,9 @@ func Run(ctx context.Context, cfg *config.Config, client *docker.Client, snapsho
 	res := Result{Status: manifest.StatusFailed}
 	m, err := manifest.Read(snapshotDir)
 	if err != nil {
+		return res, err
+	}
+	if err := requireCompleteSnapshot(cfg, m); err != nil {
 		return res, err
 	}
 	for _, e := range m.Targets {
@@ -67,7 +70,7 @@ func Run(ctx context.Context, cfg *config.Config, client *docker.Client, snapsho
 	res.Container = container.Name()
 	defer func() {
 		if opts.KeepContainer {
-			fmt.Fprintf(log, "keeping verify container %s\n", container.Name())
+			fmt.Fprintf(log, "keeping verify container %s; it holds restored snapshot data\n", container.Name())
 			return
 		}
 		stopCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -98,6 +101,26 @@ func Run(ctx context.Context, cfg *config.Config, client *docker.Client, snapsho
 	return res, nil
 }
 
+func requireCompleteSnapshot(cfg *config.Config, m manifest.Manifest) error {
+	if len(m.Targets) == 0 {
+		return fmt.Errorf("snapshot has no database targets")
+	}
+	have := map[string]bool{}
+	for _, e := range m.Targets {
+		have[e.Name] = true
+	}
+	var missing []string
+	for _, t := range cfg.Targets {
+		if !have[t.Name] {
+			missing = append(missing, t.Name)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("snapshot is missing configured target(s): %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
 func verifyTarget(ctx context.Context, cfg *config.Config, container *docker.VerifyContainer, snapshotDir string, e manifest.Entry, log io.Writer, res *Result) manifest.TargetResult {
 	tr := manifest.TargetResult{Name: e.Name, Status: manifest.StatusFailed, Rows: map[string]int64{}}
 	t, ok := cfg.Target(e.Name)
@@ -107,7 +130,12 @@ func verifyTarget(ctx context.Context, cfg *config.Config, container *docker.Ver
 		return tr
 	}
 
-	dumpPath := filepath.Join(snapshotDir, e.File)
+	dumpPath, err := safepath.Join(snapshotDir, e.File)
+	if err != nil {
+		tr.Detail = err.Error()
+		res.Failures++
+		return tr
+	}
 	f, err := os.Open(dumpPath)
 	if err != nil {
 		tr.Detail = err.Error()
@@ -126,7 +154,7 @@ func verifyTarget(ctx context.Context, cfg *config.Config, container *docker.Ver
 	res.Passes++
 
 	for _, ext := range t.RequiredExtensions {
-		got, err := container.Query(ctx, db, "SELECT count(*) FROM pg_extension WHERE extname = '"+ext+"';")
+		got, err := container.Query(ctx, db, "SELECT count(*) FROM pg_extension WHERE extname = "+config.QuoteLiteral(ext)+";")
 		if err != nil || got != "1" {
 			tr.Detail = fmt.Sprintf("required extension %q missing", ext)
 			res.Failures++
@@ -136,7 +164,7 @@ func verifyTarget(ctx context.Context, cfg *config.Config, container *docker.Ver
 	}
 
 	for _, table := range t.RequiredTables {
-		got, err := container.Query(ctx, db, "SELECT to_regclass('public."+table+"') IS NOT NULL;")
+		got, err := container.Query(ctx, db, "SELECT to_regclass("+config.QuoteLiteral("public."+table)+") IS NOT NULL;")
 		if err != nil || got != "t" {
 			tr.Detail = fmt.Sprintf("required table %q missing", table)
 			res.Failures++
@@ -146,7 +174,7 @@ func verifyTarget(ctx context.Context, cfg *config.Config, container *docker.Ver
 	}
 
 	for table, min := range t.MinRows {
-		got, err := container.Query(ctx, db, "SELECT count(*) FROM "+table+";")
+		got, err := container.Query(ctx, db, "SELECT count(*) FROM "+config.QuoteIdent(table)+";")
 		if err != nil {
 			tr.Detail = fmt.Sprintf("count %s: %v", table, err)
 			res.Failures++
@@ -169,6 +197,11 @@ func verifyTarget(ctx context.Context, cfg *config.Config, container *docker.Ver
 	}
 
 	for i, q := range t.SmokeSQL {
+		if err := config.ValidSmokeSQL(q); err != nil {
+			tr.Detail = fmt.Sprintf("smoke query %d: %v", i+1, err)
+			res.Failures++
+			return tr
+		}
 		if _, err := container.Query(ctx, db, q); err != nil {
 			tr.Detail = fmt.Sprintf("smoke query %d: %v", i+1, err)
 			res.Failures++

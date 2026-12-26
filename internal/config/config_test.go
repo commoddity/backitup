@@ -98,6 +98,10 @@ func TestValidateRejects(t *testing.T) {
 		{name: "duplicate target", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\n  - name: a\n    database: b\n"},
 		{name: "bundle enabled with nothing", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\nbundle:\n  enabled: true\n"},
 		{name: "unknown field", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\nnope: 1\n"},
+		{name: "dump path traversal", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\n    file: ../x.dump\n"},
+		{name: "undigested verify image", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\nverify:\n  image: postgres:18\n"},
+		{name: "mutating smoke sql", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\n    smoke_sql:\n      - DELETE FROM users\n"},
+		{name: "bundle path escape", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\nbundle:\n  enabled: true\n  paths:\n    - ../secret\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -153,6 +157,36 @@ func TestPostgresPasswordMissing(t *testing.T) {
 	}
 	if _, err := cfg.PostgresPassword(); err == nil {
 		t.Fatal("expected an error for an unset password")
+	}
+}
+
+func TestIsLiveDatabase(t *testing.T) {
+	cfg, _, err := Load(writeConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	for _, name := range []string{"appdb", "APPDB", "postgres", "template1"} {
+		if !cfg.IsLiveDatabase(name) {
+			t.Errorf("%q should be treated as live", name)
+		}
+	}
+	if cfg.IsLiveDatabase("scratch") {
+		t.Error("scratch should not be treated as live")
+	}
+}
+
+func TestSmokeSQLAndQuoting(t *testing.T) {
+	if err := ValidSmokeSQL("SELECT count(*) FROM users;"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidSmokeSQL("DELETE FROM users"); err == nil {
+		t.Fatal("expected mutating SQL to be rejected")
+	}
+	if got := QuoteIdent(`users`); got != `"users"` {
+		t.Errorf("QuoteIdent = %q", got)
+	}
+	if got := QuoteLiteral(`o'reilly`); got != `'o''reilly'` {
+		t.Errorf("QuoteLiteral = %q", got)
 	}
 }
 

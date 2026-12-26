@@ -7,11 +7,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/commoddity/backitup/internal/config"
 	"github.com/commoddity/backitup/internal/docker"
 	"github.com/commoddity/backitup/internal/manifest"
+	"github.com/commoddity/backitup/internal/safepath"
 )
 
 // Options controls one backup run.
@@ -43,16 +45,31 @@ func Run(ctx context.Context, cfg *config.Config, client *docker.Client, opts Op
 		return res, err
 	}
 
-	if err := os.MkdirAll(cfg.Storage.SnapshotsDir, 0o755); err != nil {
+	if err := os.MkdirAll(cfg.Storage.SnapshotsDir, 0o750); err != nil {
 		return res, fmt.Errorf("create snapshots dir: %w", err)
 	}
+	unlock, err := lockSnapshots(cfg.Storage.SnapshotsDir)
+	if err != nil {
+		return res, err
+	}
+	defer unlock()
+
 	now := time.Now().UTC()
 	stamp := now.Format("20060102T150405Z")
 	dir := filepath.Join(cfg.Storage.SnapshotsDir, stamp)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	if err := os.Mkdir(dir, 0o750); err != nil {
+		if os.IsExist(err) {
+			return res, fmt.Errorf("snapshot %s already exists", stamp)
+		}
 		return res, fmt.Errorf("create snapshot dir: %w", err)
 	}
 	res.Dir = dir
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.RemoveAll(dir)
+		}
+	}()
 
 	pgDumpVer, err := client.PgDumpVersion(ctx)
 	if err != nil {
@@ -96,8 +113,25 @@ func Run(ctx context.Context, cfg *config.Config, client *docker.Client, opts Op
 		return res, err
 	}
 	res.Manifest = m
+	ok = true
 	fmt.Fprintf(log, "manifest written to %s\n", filepath.Join(dir, manifest.FileName))
 	return res, nil
+}
+
+func lockSnapshots(dir string) (func(), error) {
+	path := filepath.Join(dir, ".lock")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open backup lock: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("another backup is running")
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
 
 func selectTargets(cfg *config.Config, names []string) ([]config.Target, error) {
@@ -123,7 +157,10 @@ func dumpTarget(ctx context.Context, cfg *config.Config, client *docker.Client, 
 		PgDumpVer: pgDumpVer,
 		ServerVer: serverVer,
 	}
-	dest := filepath.Join(dir, entry.File)
+	dest, err := safepath.Join(dir, entry.File)
+	if err != nil {
+		return entry, err
+	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
 		return entry, fmt.Errorf("create %s: %w", filepath.Dir(entry.File), err)
 	}
@@ -189,23 +226,29 @@ func writeBundle(cfg *config.Config, dir string) (*manifest.Bundle, []string, er
 }
 
 func copyPath(baseDir, rel, destRoot string, secret bool, bundle *manifest.Bundle) error {
-	src := rel
-	if !filepath.IsAbs(src) {
-		src = filepath.Join(baseDir, rel)
+	src, err := safepath.Join(baseDir, rel)
+	if err != nil {
+		return fmt.Errorf("bundle %s: %w", rel, err)
 	}
-	info, err := os.Stat(src)
+	if err := safepath.RefuseSymlink(src); err != nil {
+		return fmt.Errorf("bundle %s: %w", rel, err)
+	}
+	info, err := os.Lstat(src)
 	if err != nil {
 		return fmt.Errorf("bundle %s: %w", rel, err)
 	}
 	if info.IsDir() {
-		return filepath.Walk(src, func(path string, fi os.FileInfo, err error) error {
+		return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
-			if fi.IsDir() {
+			if d.Type()&os.ModeSymlink != 0 {
+				return fmt.Errorf("bundle %s: refusing symlink %s", rel, path)
+			}
+			if d.IsDir() {
 				return nil
 			}
-			relInside, err := filepath.Rel(baseDir, path)
+			relInside, err := safepath.RelUnder(baseDir, path)
 			if err != nil {
 				return err
 			}
@@ -216,7 +259,13 @@ func copyPath(baseDir, rel, destRoot string, secret bool, bundle *manifest.Bundl
 }
 
 func copyFile(src, rel, destRoot string, secret bool, bundle *manifest.Bundle) error {
-	dest := filepath.Join(destRoot, rel)
+	if err := safepath.RefuseSymlink(src); err != nil {
+		return fmt.Errorf("bundle %s: %w", rel, err)
+	}
+	dest, err := safepath.Join(destRoot, rel)
+	if err != nil {
+		return fmt.Errorf("bundle %s: %w", rel, err)
+	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
 		return fmt.Errorf("create bundle dir: %w", err)
 	}
@@ -239,6 +288,9 @@ func copyFile(src, rel, destRoot string, secret bool, bundle *manifest.Bundle) e
 	}
 	if err := out.Close(); err != nil {
 		return fmt.Errorf("close %s: %w", rel, err)
+	}
+	if err := os.Chmod(dest, mode); err != nil {
+		return fmt.Errorf("chmod %s: %w", rel, err)
 	}
 	sum, size, err := manifest.Checksum(dest)
 	if err != nil {

@@ -35,6 +35,14 @@ func (c *Client) composeArgs(extra ...string) []string {
 	return append(args, extra...)
 }
 
+func pgEnv(password string) []string {
+	return runner.Environ("PGPASSWORD=" + password)
+}
+
+func (c *Client) livePassword() (string, error) {
+	return c.Cfg.PostgresPassword()
+}
+
 // CheckProject refuses to run unless the configured Compose project exists and
 // its database service is running.
 func (c *Client) CheckProject(ctx context.Context) error {
@@ -55,20 +63,25 @@ func (c *Client) CheckProject(ctx context.Context) error {
 	return fmt.Errorf("compose project %q: service %q is not running (found %v)", c.Cfg.Project, c.Cfg.Compose.DBService, running)
 }
 
-// PgDump streams a custom-format dump of database into w. The password reaches
-// the container only through its own environment, never the host process list.
+// PgDump streams a custom-format dump of database into w. The password is
+// passed through the process environment, never the host argument list.
 func (c *Client) PgDump(ctx context.Context, database string, password string, w io.Writer) error {
 	args := []string{"pg_dump", "-U", c.Cfg.Compose.PostgresUser, "-d", database, "-Fc"}
 	var cmd runner.Command
 	if c.Cfg.Compose.PgDumpPath != "" {
-		cmd = runner.Command{Name: c.Cfg.Compose.PgDumpPath, Args: []string{"-h", "127.0.0.1", "-U", c.Cfg.Compose.PostgresUser, "-d", database, "-Fc"}, Stdout: w}
-		cmd.Env = append(cmd.Env, "PGPASSWORD="+password)
+		cmd = runner.Command{
+			Name:   c.Cfg.Compose.PgDumpPath,
+			Args:   []string{"-h", "127.0.0.1", "-U", c.Cfg.Compose.PostgresUser, "-d", database, "-Fc"},
+			Stdout: w,
+			Env:    pgEnv(password),
+		}
 	} else {
 		cmd = runner.Command{
 			Name:   "docker",
-			Args:   c.composeArgs(append([]string{"exec", "-T", "-e", "PGPASSWORD=" + password, c.Cfg.Compose.DBService}, args...)...),
+			Args:   c.composeArgs(append([]string{"exec", "-T", "-e", "PGPASSWORD", c.Cfg.Compose.DBService}, args...)...),
 			Dir:    c.Cfg.Compose.Dir,
 			Stdout: w,
+			Env:    pgEnv(password),
 		}
 	}
 	if err := c.Runner.Run(ctx, cmd); err != nil {
@@ -101,10 +114,15 @@ func (c *Client) Extensions(ctx context.Context, database string) (string, error
 }
 
 func (c *Client) psql(ctx context.Context, database, query string) (string, error) {
+	password, err := c.livePassword()
+	if err != nil {
+		return "", err
+	}
 	out, err := c.Runner.Output(ctx, runner.Command{
 		Name: "docker",
-		Args: c.composeArgs("exec", "-T", c.Cfg.Compose.DBService, "psql", "-U", c.Cfg.Compose.PostgresUser, "-d", database, "-Atc", query),
+		Args: c.composeArgs("exec", "-T", "-e", "PGPASSWORD", c.Cfg.Compose.DBService, "psql", "-U", c.Cfg.Compose.PostgresUser, "-d", database, "-Atc", query),
 		Dir:  c.Cfg.Compose.Dir,
+		Env:  pgEnv(password),
 	})
 	if err != nil {
 		return "", err
@@ -121,32 +139,47 @@ type VerifyContainer struct {
 // Name returns the container name, for logs and cleanup.
 func (v *VerifyContainer) Name() string { return v.name }
 
-// Start creates a fresh container from the configured verify image. No host
-// port is published and no volume is mounted, so it cannot reach live data.
+// Start creates a fresh container from the configured verify image. The
+// container publishes no port, mounts no volume, and has no network, so it
+// cannot reach live data.
 func (c *Client) StartVerify(ctx context.Context, name string) (*VerifyContainer, error) {
 	if name == "" {
 		return nil, fmt.Errorf("verify container: name required")
 	}
+	if c.Cfg.Verify.Image == "" || !strings.Contains(c.Cfg.Verify.Image, "@sha256:") {
+		return nil, fmt.Errorf("verify.image: must be pinned by sha256 digest")
+	}
 	args := []string{
 		"run", "-d", "--rm",
+		"--network", "none",
 		"--name", name,
 		"--label", "backitup=verify",
 		"--label", "backitup.project=" + c.Cfg.Project,
-		"-e", "POSTGRES_USER=" + c.Cfg.Verify.User,
-		"-e", "POSTGRES_PASSWORD=" + c.Cfg.Verify.Password,
-		"-e", "POSTGRES_DB=" + c.Cfg.Verify.Database,
+		"-e", "POSTGRES_USER",
+		"-e", "POSTGRES_PASSWORD",
+		"-e", "POSTGRES_DB",
 	}
+	env := runner.Environ(
+		"POSTGRES_USER="+c.Cfg.Verify.User,
+		"POSTGRES_PASSWORD="+c.Cfg.Verify.Password,
+		"POSTGRES_DB="+c.Cfg.Verify.Database,
+	)
 	if c.Cfg.Verify.ShmSize != "" {
 		args = append(args, "--shm-size", c.Cfg.Verify.ShmSize)
 	}
 	if c.Cfg.Verify.MaintenanceWorkMem != "" {
-		args = append(args, "-e", "PGOPTIONS=-c maintenance_work_mem="+c.Cfg.Verify.MaintenanceWorkMem)
+		args = append(args, "-e", "PGOPTIONS")
+		env = append(env, "PGOPTIONS=-c maintenance_work_mem="+c.Cfg.Verify.MaintenanceWorkMem)
 	}
 	args = append(args, c.Cfg.Verify.Image)
-	if err := c.Runner.Run(ctx, runner.Command{Name: "docker", Args: args}); err != nil {
+	if err := c.Runner.Run(ctx, runner.Command{Name: "docker", Args: args, Env: env}); err != nil {
 		return nil, fmt.Errorf("start verify container: %w", err)
 	}
 	return &VerifyContainer{client: c, name: name}, nil
+}
+
+func (v *VerifyContainer) verifyEnv() []string {
+	return pgEnv(v.client.Cfg.Verify.Password)
 }
 
 // WaitReady blocks until the container answers pg_isready for the configured
@@ -159,8 +192,9 @@ func (v *VerifyContainer) WaitReady(ctx context.Context) error {
 	for attempt := 0; attempt < c.Cfg.Verify.ReadinessAttempts; attempt++ {
 		_, err := c.Runner.Output(ctx, runner.Command{
 			Name: "docker",
-			Args: []string{"exec", "-e", "PGPASSWORD=" + c.Cfg.Verify.Password, v.name,
+			Args: []string{"exec", "-e", "PGPASSWORD", v.name,
 				"pg_isready", "-U", c.Cfg.Verify.User, "-d", c.Cfg.Verify.Database},
+			Env: v.verifyEnv(),
 		})
 		if err != nil {
 			consecutive = 0
@@ -184,16 +218,18 @@ func (v *VerifyContainer) Restore(ctx context.Context, database string, r io.Rea
 	c := v.client
 	if err := c.Runner.Run(ctx, runner.Command{
 		Name: "docker",
-		Args: []string{"exec", "-e", "PGPASSWORD=" + c.Cfg.Verify.Password, v.name,
+		Args: []string{"exec", "-e", "PGPASSWORD", v.name,
 			"createdb", "-U", c.Cfg.Verify.User, "-T", "template0", database},
+		Env: v.verifyEnv(),
 	}); err != nil {
 		return fmt.Errorf("create verify database %s: %w", database, err)
 	}
 	if err := c.Runner.Run(ctx, runner.Command{
 		Name: "docker",
-		Args: []string{"exec", "-i", "-e", "PGPASSWORD=" + c.Cfg.Verify.Password, v.name,
+		Args: []string{"exec", "-i", "-e", "PGPASSWORD", v.name,
 			"pg_restore", "-U", c.Cfg.Verify.User, "-d", database, "--no-owner", "--exit-on-error"},
 		Stdin: r,
+		Env:   v.verifyEnv(),
 	}); err != nil {
 		return fmt.Errorf("restore into %s: %w", database, err)
 	}
@@ -204,8 +240,9 @@ func (v *VerifyContainer) Restore(ctx context.Context, database string, r io.Rea
 func (v *VerifyContainer) Query(ctx context.Context, database, query string) (string, error) {
 	out, err := v.client.Runner.Output(ctx, runner.Command{
 		Name: "docker",
-		Args: []string{"exec", "-e", "PGPASSWORD=" + v.client.Cfg.Verify.Password, v.name,
+		Args: []string{"exec", "-e", "PGPASSWORD", v.name,
 			"psql", "-U", v.client.Cfg.Verify.User, "-d", database, "-Atc", query},
+		Env: v.verifyEnv(),
 	})
 	if err != nil {
 		return "", err
@@ -229,20 +266,26 @@ func (c *Client) RestoreInto(ctx context.Context, database string, r io.Reader) 
 	if c.Cfg.IsLiveDatabase(database) {
 		return fmt.Errorf("refusing to restore into live database %q: restore into a scratch database with --target-db", database)
 	}
+	password, err := c.livePassword()
+	if err != nil {
+		return err
+	}
 	if err := c.Runner.Run(ctx, runner.Command{
 		Name: "docker",
-		Args: c.composeArgs("exec", "-T", c.Cfg.Compose.DBService,
+		Args: c.composeArgs("exec", "-T", "-e", "PGPASSWORD", c.Cfg.Compose.DBService,
 			"createdb", "-U", c.Cfg.Compose.PostgresUser, "-T", "template0", database),
 		Dir: c.Cfg.Compose.Dir,
+		Env: pgEnv(password),
 	}); err != nil {
 		return fmt.Errorf("create database %s: %w", database, err)
 	}
 	if err := c.Runner.Run(ctx, runner.Command{
 		Name: "docker",
-		Args: c.composeArgs("exec", "-T", c.Cfg.Compose.DBService,
+		Args: c.composeArgs("exec", "-T", "-e", "PGPASSWORD", c.Cfg.Compose.DBService,
 			"pg_restore", "-U", c.Cfg.Compose.PostgresUser, "-d", database, "--no-owner", "--exit-on-error"),
 		Dir:   c.Cfg.Compose.Dir,
 		Stdin: r,
+		Env:   pgEnv(password),
 	}); err != nil {
 		return fmt.Errorf("restore into %s: %w", database, err)
 	}
