@@ -121,7 +121,11 @@ The verify and retention behaviour here follows patterns proven in an earlier pr
 make test
 make lint
 make build
+make release-patch   # v0.1.0 -> v0.1.1, then push the tag
+make release-minor   # v0.1.0 -> v0.2.0, then push the tag
 ```
+
+A pushed `v*` tag starts the release workflow, which publishes the binaries.
 
 ## 📄 License
 

@@ -2,7 +2,7 @@ BIN := backitup
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.Version=$(VERSION)
 
-.PHONY: build test vet lint install clean hooks lint-terms release
+.PHONY: build test vet lint install clean hooks lint-terms release release-patch release-minor
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o $(BIN) ./cmd/backitup
@@ -33,6 +33,12 @@ release:
 	@test -n "$(TAG)" || { echo "usage: make release TAG=v1.2.3" >&2; exit 1; }
 	git tag -a "$(TAG)" -m "$(TAG)"
 	git push origin "$(TAG)"
+
+release-patch:
+	scripts/release.sh patch
+
+release-minor:
+	scripts/release.sh minor
 
 clean:
 	rm -f $(BIN)
