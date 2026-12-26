@@ -1,0 +1,26 @@
+# https://lefthook.dev/ · install once: make hooks (lefthook) or scripts/install-hooks.sh (plain git)
+#
+# Every check here is also a Makefile target, so the hook and `make lint` cannot
+# drift. The term scan reads the gitignored list; a missing list skips, so a
+# fresh clone commits normally.
+
+pre-commit:
+  parallel: true
+  commands:
+    private-terms:
+      run: scripts/check-private-terms.sh --staged
+    lint:
+      run: make lint
+
+commit-msg:
+  commands:
+    private-terms:
+      run: scripts/check-private-terms.sh --message {1}
+
+pre-push:
+  commands:
+    private-terms:
+      run: scripts/check-private-terms.sh --push
+      use_stdin: true
+    test:
+      run: make test

@@ -1,0 +1,52 @@
+# Example backitup configuration. Copy beside your Compose stack and edit.
+#
+# Every path is resolved relative to this file unless absolute.
+
+project: my-stack
+
+compose:
+  dir: .
+  file: compose.yaml
+  env_file: .env
+  db_service: db
+  postgres_user: postgres
+  password_env: POSTGRES_PASSWORD
+
+targets:
+  - name: app
+    database: appdb
+    file: app.dump
+    required_extensions:
+      - pg_trgm
+    required_tables:
+      - users
+    min_rows:
+      users: 1
+    smoke_sql:
+      - SELECT count(*) FROM users;
+
+bundle:
+  enabled: true
+  paths:
+    - compose.yaml
+    - .env.example
+  secrets:
+    - .env
+
+verify:
+  image: postgres:18.7@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  database: verify
+  user: verify
+  password: verify
+  readiness_attempts: 90
+  readiness_consecutive: 3
+
+storage:
+  snapshots_dir: backup/data/snapshots
+  status_file: backup/data/status.json
+  log_file: backup/data/backup.log
+  archive: false
+
+retention:
+  daily_keep: 7
+  weekly_keep: 4

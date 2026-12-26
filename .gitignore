@@ -1,0 +1,11 @@
+# Build output
+/backitup
+/dist/
+
+# Local configs and snapshots (root-anchored; do not shadow source directories
+# such as internal/backup/)
+/backitup.yaml
+/backup/
+
+# Operator-private term lists (see README); never tracked.
+/.private/
