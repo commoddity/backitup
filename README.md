@@ -95,18 +95,6 @@ backitup does three jobs: **backup** copies your live databases, **verify** prov
 
 ### Backup: make a copy
 
-- You ask backitup to run a backup.
-- backitup asks the live database whether the stack is running.
-- The live database answers yes.
-- backitup creates a new dated snapshot folder.
-- backitup copies each database from the live database.
-- The live database returns the database copy.
-- backitup saves the copies and extra files in the snapshot folder.
-- backitup writes the contents list and fingerprints.
-- backitup runs verify on this snapshot.
-- backitup removes older snapshots if allowed.
-- backitup tells you the snapshot is ok, or unverified if verify was skipped.
-
 ```mermaid
 sequenceDiagram
     autonumber
@@ -130,17 +118,6 @@ sequenceDiagram
 
 ### Verify: prove the copy works
 
-- You ask backitup to verify a snapshot.
-- backitup asks the snapshot folder whether all files are present and unchanged.
-- The snapshot folder answers yes.
-- backitup starts a private test container.
-- backitup loads each database copy into the throwaway database.
-- backitup runs the configured checks.
-- The throwaway database reports pass or fail.
-- backitup deletes the loaded copies.
-- backitup removes the test container.
-- backitup tells you verify ok, or verify failed.
-
 ```mermaid
 sequenceDiagram
     autonumber
@@ -162,18 +139,6 @@ sequenceDiagram
 ```
 
 ### Restore: load a copy into a spare database
-
-- You ask backitup to restore, and you name a spare database.
-- backitup asks the snapshot folder whether the files are present and unchanged.
-- The snapshot folder answers yes.
-- backitup shows you the plan.
-- backitup asks the live stack whether it is running.
-- The live stack answers yes.
-- backitup replaces the spare database if it already exists.
-- backitup reads the database copy from the snapshot folder.
-- backitup loads the copy into the spare database.
-- backitup tells you the restore finished.
-- You inspect the spare database, then swap only if you decide to.
 
 ```mermaid
 sequenceDiagram
