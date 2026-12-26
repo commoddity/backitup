@@ -2,7 +2,7 @@ BIN := backitup
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.Version=$(VERSION)
 
-.PHONY: build test vet lint install clean hooks lint-terms release release-patch release-minor
+.PHONY: build test vet lint coverage vuln install clean hooks lint-terms release release-patch release-minor
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o $(BIN) ./cmd/backitup
@@ -15,6 +15,13 @@ vet:
 
 lint: vet
 	gofmt -l . | tee /dev/stderr | wc -l | grep -qx 0
+	staticcheck ./...
+
+coverage:
+	scripts/check-coverage.sh 60
+
+vuln:
+	govulncheck ./...
 
 lint-terms:
 	scripts/check-private-terms.sh --all

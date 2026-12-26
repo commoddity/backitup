@@ -1,6 +1,7 @@
 # Build output
 /backitup
 /dist/
+/cover.out
 
 # Local configs and snapshots (root-anchored; do not shadow source directories
 # such as internal/backup/)

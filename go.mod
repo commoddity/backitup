@@ -1,5 +1,5 @@
 module github.com/commoddity/backitup
 
-go 1.27.3
+go 1.27.5
 
-require gopkg.in/yaml.v3 v3.0.1 // indirect
+require gopkg.in/yaml.v3 v3.0.1

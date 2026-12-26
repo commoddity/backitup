@@ -43,7 +43,7 @@ One static binary, no runtime dependencies. A YAML file names the Compose projec
 ### 📋 Requirements
 
 - Docker
-- Go 1.27+
+- Go 1.27.5+
 - A running Compose stack whose database service is Postgres
 
 ### ▶️ Run
@@ -82,9 +82,9 @@ backitup prune   --config backitup.yaml
 backitup restore --config backitup.yaml --snapshot 20260102T030405Z --target-db scratch_check
 ```
 
-- **`backup`** dumps each target, writes the bundle, then verifies unless `--skip-verify` is set.
-- **`verify`** re-proves an existing snapshot: integrity, a disposable container, a restore of every dump, and the configured smoke queries.
-- **`restore`** plans by default. A write requires `--target-db NAME` and always goes into that scratch database. The tool refuses a live database name.
+- **`backup`** dumps each target, writes the bundle, then verifies unless `--skip-verify` is set. A skipped verify leaves the snapshot unverified.
+- **`verify`** re-proves an existing snapshot: integrity, a disposable container, a restore of every dump, and the configured smoke queries. The snapshot must contain every configured target.
+- **`restore`** plans by default. A write requires `--target-db NAME` and always goes into a scratch database. One selected target restores into `NAME`; several targets restore into `NAME_<target>`. The tool refuses a live database name.
 - **`prune`** keeps N daily and M weekly snapshots. Unverified snapshots are never pruned, and the newest verified snapshot always survives.
 
 ## ⚙️ Configuration
@@ -105,9 +105,10 @@ See [`example.yaml`](example.yaml). The fields that matter:
 
 ## 🛡️ Safety properties
 
-- A snapshot only counts as verified when every dump restored and every check passed; a failed verify exits non-zero.
-- The verify container is created with `--rm`, publishes no port and mounts no volume, so it cannot reach live data. It is removed even when verification fails.
+- A snapshot only counts as verified when every configured target is present, every dump restored, and every check passed; a failed verify exits non-zero. `--skip-verify` records the snapshot as unverified.
+- The verify container is created with `--rm` and `--network none`, publishes no port and mounts no volume, so it cannot reach live data. It is removed even when verification fails.
 - `restore` refuses to write into a live database. Pass `--target-db` to restore into a scratch database, inspect it, then swap deliberately.
+- Snapshot, bundle, and restore paths stay inside their intended directories. Symlinks are refused. Database passwords are passed through the environment, not the process argument list.
 - `status.json` and the manifest are replaced atomically, so a crash leaves the previous good copy in place.
 - The tool never uploads anything. Copy the snapshot directory with whatever off-host process you already run.
 
@@ -144,6 +145,7 @@ internal/manifest/       checksums and snapshot index
 internal/status/         last-run status file
 internal/docker/         Compose and container commands
 internal/runner/         process runner
+internal/safepath/       path confinement
 example.yaml
 scripts/                 term scan and hook installer
 ```

@@ -127,6 +127,48 @@ func TestStatusAndList(t *testing.T) {
 	}
 }
 
+func TestRestoreDryRunAndPrune(t *testing.T) {
+	root := t.TempDir()
+	cfgPath := filepath.Join(root, "backitup.yaml")
+	body := "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: app\n    database: appdb\nstorage:\n  snapshots_dir: snaps\n  status_file: status.json\n  log_file: backup.log\nretention:\n  daily_keep: 1\n  weekly_keep: 0\n"
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap := filepath.Join(root, "snaps", "20260102T030405Z")
+	if err := os.MkdirAll(filepath.Join(snap, "postgres"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	dump := filepath.Join(snap, "postgres", "app.dump")
+	if err := os.WriteFile(dump, []byte("dump"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum, size, err := manifest.Checksum(dump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.Write(snap, manifest.Manifest{
+		FormatVersion: manifest.FormatVersion,
+		CreatedAt:     time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		Targets:       []manifest.Entry{{Name: "app", Database: "appdb", File: "postgres/app.dump", SHA256: sum, SizeBytes: size}},
+		Verify:        &manifest.Verify{Status: manifest.StatusOK},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"restore", "--config", cfgPath, "--snapshot", "20260102T030405Z", "--target-db", "scratch", "--dry-run"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), "scratch") {
+		t.Errorf("restore plan = %q", stdout.String())
+	}
+
+	stdout.Reset()
+	if err := run([]string{"prune", "--config", cfgPath, "--dry-run"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLogWriter(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nested", "backup.log")
 	var stdout bytes.Buffer
