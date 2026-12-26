@@ -36,7 +36,8 @@ type Result struct {
 func (r Result) OK() bool { return r.Failures == 0 && r.Status == manifest.StatusOK }
 
 // Run checks the snapshot's integrity, then restores every target into a fresh
-// container and queries it. The container is always removed.
+// container and queries it. Restored databases are dropped before return.
+// The container is removed unless KeepContainer is set.
 func Run(ctx context.Context, cfg *config.Config, client *docker.Client, snapshotDir string, opts Options, log io.Writer) (Result, error) {
 	res := Result{Status: manifest.StatusFailed}
 	m, err := manifest.Read(snapshotDir)
@@ -69,12 +70,20 @@ func Run(ctx context.Context, cfg *config.Config, client *docker.Client, snapsho
 	}
 	res.Container = container.Name()
 	defer func() {
-		if opts.KeepContainer {
-			fmt.Fprintf(log, "keeping verify container %s; it holds restored snapshot data\n", container.Name())
-			return
-		}
 		stopCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
+		dropped := true
+		for _, e := range m.Targets {
+			db := cfg.Verify.Database + "_" + sanitize(e.Name)
+			if err := container.DropDatabase(stopCtx, db); err != nil {
+				fmt.Fprintf(log, "cleanup: %v\n", err)
+				dropped = false
+			}
+		}
+		if opts.KeepContainer && dropped {
+			fmt.Fprintf(log, "keeping verify container %s after dropping restored databases\n", container.Name())
+			return
+		}
 		if err := container.Stop(stopCtx); err != nil {
 			fmt.Fprintf(log, "cleanup: %v\n", err)
 		}
@@ -130,13 +139,7 @@ func verifyTarget(ctx context.Context, cfg *config.Config, container *docker.Ver
 		return tr
 	}
 
-	dumpPath, err := safepath.Join(snapshotDir, e.File)
-	if err != nil {
-		tr.Detail = err.Error()
-		res.Failures++
-		return tr
-	}
-	f, err := os.Open(dumpPath)
+	f, err := safepath.Open(snapshotDir, e.File)
 	if err != nil {
 		tr.Detail = err.Error()
 		res.Failures++
@@ -202,7 +205,7 @@ func verifyTarget(ctx context.Context, cfg *config.Config, container *docker.Ver
 			res.Failures++
 			return tr
 		}
-		if _, err := container.Query(ctx, db, q); err != nil {
+		if _, err := container.QueryReadOnly(ctx, db, q); err != nil {
 			tr.Detail = fmt.Sprintf("smoke query %d: %v", i+1, err)
 			res.Failures++
 			return tr

@@ -269,7 +269,7 @@ func copyFile(src, rel, destRoot string, secret bool, bundle *manifest.Bundle) e
 	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
 		return fmt.Errorf("create bundle dir: %w", err)
 	}
-	in, err := os.Open(src)
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", rel, err)
 	}
@@ -278,7 +278,7 @@ func copyFile(src, rel, destRoot string, secret bool, bundle *manifest.Bundle) e
 	if secret {
 		mode = 0o600
 	}
-	out, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|syscall.O_NOFOLLOW, mode)
 	if err != nil {
 		return fmt.Errorf("create %s: %w", rel, err)
 	}

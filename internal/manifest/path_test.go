@@ -21,6 +21,28 @@ func TestVerifyBundleRejectsEscapingPath(t *testing.T) {
 	}
 }
 
+func TestVerifyEntryRejectsDumpSymlink(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "secret.dump")
+	if err := os.WriteFile(outside, []byte("secret-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "postgres"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "postgres", "app.dump")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	sum, size, err := Checksum(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyEntry(dir, Entry{File: "postgres/app.dump", SHA256: sum, SizeBytes: size}); err == nil {
+		t.Fatal("expected a dump symlink to be refused")
+	}
+}
+
 func TestReadRejectsOversizedManifest(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, FileName)

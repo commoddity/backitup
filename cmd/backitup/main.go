@@ -204,7 +204,7 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to the config file")
 	snapshot := fs.String("snapshot", "", "snapshot directory")
-	keep := fs.Bool("keep-container", false, "leave the throwaway container for inspection")
+	keep := fs.Bool("keep-container", false, "leave the throwaway container after dropping restored databases")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

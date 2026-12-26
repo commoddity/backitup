@@ -24,13 +24,14 @@ const (
 )
 
 var (
-	identRE   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	fileRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-	projectRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
-	digestRE  = regexp.MustCompile(`@sha256:[A-Fa-f0-9]{64}$`)
-	shmRE     = regexp.MustCompile(`^[0-9]+[bBkKmMgG]?$`)
-	workMemRE = regexp.MustCompile(`^[0-9]+[kKmMgG]?[bB]?$`)
-	stampRE   = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z$`)
+	identRE    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	fileRE     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	projectRE  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+	digestRE   = regexp.MustCompile(`@sha256:[A-Fa-f0-9]{64}$`)
+	shmRE      = regexp.MustCompile(`^[0-9]+[bBkKmMgG]?$`)
+	workMemRE  = regexp.MustCompile(`^[0-9]+[kKmMgG]?[bB]?$`)
+	stampRE    = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z$`)
+	mutatingRE = regexp.MustCompile(`(?i)\b(INSERT|UPDATE|DELETE|MERGE|UPSERT|DROP|ALTER|CREATE|TRUNCATE|GRANT|REVOKE|COPY|CALL|DO|EXECUTE|VACUUM|REINDEX|CLUSTER|COMMENT|LOCK|NOTIFY|LISTEN|UNLISTEN|LOAD|REFRESH|PREPARE|DEALLOCATE|DECLARE|FETCH|MOVE|CLOSE|CHECKPOINT|SET|RESET|DISCARD)\b`)
 )
 
 // Config is the root document.
@@ -360,6 +361,9 @@ func ValidSmokeSQL(query string) error {
 	}
 	if strings.Contains(upper, " INTO ") {
 		return errors.New("must not use SELECT INTO")
+	}
+	if mutatingRE.MatchString(q) {
+		return errors.New("must be a read-only query")
 	}
 	for _, r := range q {
 		if r == 0 || (!unicode.IsPrint(r) && !unicode.IsSpace(r)) {

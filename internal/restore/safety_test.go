@@ -42,6 +42,9 @@ func TestExecuteRestoresEachTargetAndChecksProject(t *testing.T) {
 	if !strings.Contains(joined, "scratch_app") || !strings.Contains(joined, "scratch_other") {
 		t.Errorf("restore destinations missing:\n%s", joined)
 	}
+	if !strings.Contains(joined, "dropdb") {
+		t.Errorf("restore did not replace an existing scratch database:\n%s", joined)
+	}
 }
 
 func TestExtractBundleRefusesEscapingManifestPath(t *testing.T) {
@@ -60,6 +63,42 @@ func TestExtractBundleRefusesEscapingManifestPath(t *testing.T) {
 		t.Fatal("expected an escaping bundle path to be refused")
 	}
 	_ = cfg
+}
+
+func TestExtractBundleRefusesDestinationSymlink(t *testing.T) {
+	dir, _ := snapshotWithTargets(t)
+	if err := os.MkdirAll(filepath.Join(dir, "config"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(dir, "config", ".env")
+	if err := os.WriteFile(secret, []byte("NEW=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum, size, err := manifest.Checksum(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside.env")
+	if err := os.WriteFile(outside, []byte("OLD=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dest, ".env")); err != nil {
+		t.Fatal(err)
+	}
+	b := &manifest.Bundle{Files: []manifest.BundleFile{{
+		Path: "config/.env", Secret: true, SizeBytes: size, SHA256: sum,
+	}}}
+	if err := extractBundle(dir, b, dest); err == nil {
+		t.Fatal("expected a destination symlink to be refused")
+	}
+	got, err := os.ReadFile(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "OLD=1\n" {
+		t.Fatalf("extract wrote through the destination symlink: %q", got)
+	}
 }
 
 func TestExtractBundleWritesSecretMode(t *testing.T) {

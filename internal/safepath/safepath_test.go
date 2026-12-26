@@ -54,3 +54,71 @@ func TestRefuseSymlink(t *testing.T) {
 		t.Fatal("expected symlink refusal")
 	}
 }
+
+func TestOpenRefusesSymlinkAndParentSymlink(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "postgres"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	real := filepath.Join(dir, "postgres", "app.dump")
+	if err := os.WriteFile(real, []byte("dump"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := Open(dir, "postgres/app.dump")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	if err := os.Remove(real); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.dump")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, real); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir, "postgres/app.dump"); err == nil {
+		t.Fatal("expected a dump symlink to be refused")
+	}
+
+	if err := os.Remove(real); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "postgres")); err != nil {
+		t.Fatal(err)
+	}
+	outsideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outsideDir, "app.dump"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(dir, "postgres")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir, "postgres/app.dump"); err == nil {
+		t.Fatal("expected a parent symlink to be refused")
+	}
+}
+
+func TestCreateRefusesDestinationSymlink(t *testing.T) {
+	dest := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside.env")
+	if err := os.WriteFile(outside, []byte("OLD=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dest, ".env")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Create(dest, ".env", 0o600); err == nil {
+		t.Fatal("expected a destination symlink to be refused")
+	}
+	got, err := os.ReadFile(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "OLD=1\n" {
+		t.Fatalf("outside file changed: %q", got)
+	}
+}

@@ -44,6 +44,17 @@ func (f *fakeRunner) Output(ctx context.Context, cmd runner.Command) ([]byte, er
 	return nil, nil
 }
 
+func envHas(env [][]string, want string) bool {
+	for _, row := range env {
+		for _, e := range row {
+			if e == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func writeSnapshot(t *testing.T, targets []manifest.Entry) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -118,8 +129,14 @@ func TestRunProvesACompleteSnapshot(t *testing.T) {
 	if strings.Contains(joined, "verify-secret") {
 		t.Errorf("verify password appeared on argv:\n%s", joined)
 	}
+	if !strings.Contains(joined, "dropdb") || !strings.Contains(joined, "verify_app") {
+		t.Errorf("restored database was not dropped:\n%s", joined)
+	}
 	if !strings.Contains(joined, "rm -f backitup-verify-test") {
 		t.Errorf("container was not removed:\n%s", joined)
+	}
+	if !strings.Contains(joined, "default_transaction_read_only=on") && !envHas(fr.env, "PGOPTIONS=-c default_transaction_read_only=on") {
+		t.Errorf("smoke SQL was not run read-only:\n%s", joined)
 	}
 }
 
@@ -149,6 +166,51 @@ func TestRunRequiresDigestPinnedImage(t *testing.T) {
 	client := docker.New(&fakeRunner{}, cfg)
 	if _, err := Run(context.Background(), cfg, client, dir, Options{}, &bytes.Buffer{}); err == nil {
 		t.Fatal("expected an undigested image to be rejected")
+	}
+}
+
+func TestKeepContainerDropsRestoredData(t *testing.T) {
+	dir := writeSnapshot(t, []manifest.Entry{{Name: "app", Database: "appdb", File: "postgres/app.dump"}})
+	cfg := testConfig()
+	fr := &fakeRunner{}
+	client := docker.New(fr, cfg)
+	client.Sleep = func(time.Duration) {}
+	var log bytes.Buffer
+	res, err := Run(context.Background(), cfg, client, dir, Options{KeepContainer: true, ContainerName: "keep-me"}, &log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.OK() {
+		t.Fatalf("verify failed: %+v", res)
+	}
+	joined := strings.Join(fr.calls, "\n")
+	if strings.Contains(joined, "rm -f keep-me") {
+		t.Fatalf("container was removed despite keep-container:\n%s", joined)
+	}
+	if !strings.Contains(joined, "dropdb") || !strings.Contains(joined, "verify_app") {
+		t.Fatalf("keep-container left restored data:\n%s", joined)
+	}
+	if !strings.Contains(log.String(), "dropping restored databases") {
+		t.Fatalf("log = %q", log.String())
+	}
+}
+
+func TestRunRejectsDumpSymlink(t *testing.T) {
+	dir := writeSnapshot(t, []manifest.Entry{{Name: "app", Database: "appdb", File: "postgres/app.dump"}})
+	dump := filepath.Join(dir, "postgres", "app.dump")
+	if err := os.Remove(dump); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.dump")
+	if err := os.WriteFile(outside, []byte("dump-app"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, dump); err != nil {
+		t.Fatal(err)
+	}
+	client := docker.New(&fakeRunner{}, testConfig())
+	if _, err := Run(context.Background(), testConfig(), client, dir, Options{}, &bytes.Buffer{}); err == nil {
+		t.Fatal("expected a dump symlink to be refused")
 	}
 }
 

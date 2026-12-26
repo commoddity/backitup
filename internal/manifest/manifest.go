@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/commoddity/backitup/internal/safepath"
@@ -125,28 +126,41 @@ func Read(dir string) (Manifest, error) {
 	return m, nil
 }
 
-// Checksum returns the SHA-256 of a file.
+// Checksum returns the SHA-256 of a regular file. Symlinks are refused.
 func Checksum(path string) (string, int64, error) {
-	f, err := os.Open(path)
+	if err := safepath.RefuseSymlink(path); err != nil {
+		return "", 0, fmt.Errorf("checksum %s: %w", filepath.Base(path), err)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return "", 0, fmt.Errorf("checksum %s: %w", filepath.Base(path), err)
 	}
 	defer f.Close()
+	return hashFile(f, filepath.Base(path))
+}
+
+// ChecksumUnder returns the SHA-256 of a regular file confined to dir.
+func ChecksumUnder(dir, rel string) (string, int64, error) {
+	f, err := safepath.Open(dir, rel)
+	if err != nil {
+		return "", 0, fmt.Errorf("checksum %s: %w", rel, err)
+	}
+	defer f.Close()
+	return hashFile(f, rel)
+}
+
+func hashFile(f *os.File, name string) (string, int64, error) {
 	h := sha256.New()
 	n, err := io.Copy(h, f)
 	if err != nil {
-		return "", 0, fmt.Errorf("checksum %s: %w", filepath.Base(path), err)
+		return "", 0, fmt.Errorf("checksum %s: %w", name, err)
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
 // VerifyEntry checks that an entry's file still matches its recorded checksum.
 func VerifyEntry(dir string, e Entry) error {
-	path, err := safepath.Join(dir, e.File)
-	if err != nil {
-		return err
-	}
-	sum, size, err := Checksum(path)
+	sum, size, err := ChecksumUnder(dir, e.File)
 	if err != nil {
 		return err
 	}
@@ -165,11 +179,7 @@ func VerifyBundle(dir string, b *Bundle) error {
 		return nil
 	}
 	for _, f := range b.Files {
-		path, err := safepath.Join(dir, f.Path)
-		if err != nil {
-			return err
-		}
-		sum, size, err := Checksum(path)
+		sum, size, err := ChecksumUnder(dir, f.Path)
 		if err != nil {
 			return err
 		}

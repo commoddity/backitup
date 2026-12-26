@@ -102,6 +102,44 @@ func TestStartVerifyIsolatesNetworkAndHidesPassword(t *testing.T) {
 	}
 }
 
+func TestRestoreIntoReplacesScratchDatabase(t *testing.T) {
+	cfg := passwordConfig(t)
+	cfg.Targets = []config.Target{{Name: "app", Database: "appdb"}}
+	cr := &captureRunner{}
+	client := New(cr, cfg)
+	if err := client.RestoreInto(context.Background(), "scratch_db", strings.NewReader("dump")); err != nil {
+		t.Fatal(err)
+	}
+	if len(cr.calls) != 3 {
+		t.Fatalf("calls = %d", len(cr.calls))
+	}
+	drop := strings.Join(cr.calls[0].Args, " ")
+	create := strings.Join(cr.calls[1].Args, " ")
+	if !strings.Contains(drop, "dropdb") || !strings.Contains(drop, "--if-exists") || !strings.Contains(drop, "scratch_db") {
+		t.Fatalf("first call = %s", drop)
+	}
+	if !strings.Contains(create, "createdb") || !strings.Contains(create, "scratch_db") {
+		t.Fatalf("second call = %s", create)
+	}
+}
+
+func TestQueryReadOnlySetsTransaction(t *testing.T) {
+	cfg := passwordConfig(t)
+	cr := &captureRunner{}
+	client := New(cr, cfg)
+	v := &VerifyContainer{client: client, name: "backitup-verify-test"}
+	if _, err := v.QueryReadOnly(context.Background(), "verify_app", "SELECT 1"); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(cr.calls[0].Args, " ")
+	if !strings.Contains(joined, "-e PGOPTIONS") {
+		t.Fatalf("args = %s", joined)
+	}
+	if !envHas(cr.calls[0].Env, "PGOPTIONS=-c default_transaction_read_only=on") {
+		t.Fatal("read-only PGOPTIONS missing")
+	}
+}
+
 func envHas(env []string, want string) bool {
 	for _, e := range env {
 		if e == want {

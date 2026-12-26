@@ -238,16 +238,41 @@ func (v *VerifyContainer) Restore(ctx context.Context, database string, r io.Rea
 
 // Query runs one query and returns its unaligned output.
 func (v *VerifyContainer) Query(ctx context.Context, database, query string) (string, error) {
+	return v.query(ctx, []string{"exec", "-e", "PGPASSWORD", v.name,
+		"psql", "-U", v.client.Cfg.Verify.User, "-d", database, "-Atc", query}, v.verifyEnv())
+}
+
+// QueryReadOnly runs one query in a read-only transaction so a smoke check
+// cannot change the restored copy.
+func (v *VerifyContainer) QueryReadOnly(ctx context.Context, database, query string) (string, error) {
+	env := append(v.verifyEnv(), "PGOPTIONS=-c default_transaction_read_only=on")
+	return v.query(ctx, []string{"exec", "-e", "PGPASSWORD", "-e", "PGOPTIONS", v.name,
+		"psql", "-U", v.client.Cfg.Verify.User, "-d", database, "-Atc", query}, env)
+}
+
+func (v *VerifyContainer) query(ctx context.Context, args, env []string) (string, error) {
 	out, err := v.client.Runner.Output(ctx, runner.Command{
 		Name: "docker",
-		Args: []string{"exec", "-e", "PGPASSWORD", v.name,
-			"psql", "-U", v.client.Cfg.Verify.User, "-d", database, "-Atc", query},
-		Env: v.verifyEnv(),
+		Args: args,
+		Env:  env,
 	})
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// DropDatabase removes a database from the verify container if it exists.
+func (v *VerifyContainer) DropDatabase(ctx context.Context, database string) error {
+	if err := v.client.Runner.Run(ctx, runner.Command{
+		Name: "docker",
+		Args: []string{"exec", "-e", "PGPASSWORD", v.name,
+			"dropdb", "-U", v.client.Cfg.Verify.User, "--if-exists", database},
+		Env: v.verifyEnv(),
+	}); err != nil {
+		return fmt.Errorf("drop verify database %s: %w", database, err)
+	}
+	return nil
 }
 
 // Stop removes the container.
@@ -269,6 +294,15 @@ func (c *Client) RestoreInto(ctx context.Context, database string, r io.Reader) 
 	password, err := c.livePassword()
 	if err != nil {
 		return err
+	}
+	if err := c.Runner.Run(ctx, runner.Command{
+		Name: "docker",
+		Args: c.composeArgs("exec", "-T", "-e", "PGPASSWORD", c.Cfg.Compose.DBService,
+			"dropdb", "-U", c.Cfg.Compose.PostgresUser, "--if-exists", database),
+		Dir: c.Cfg.Compose.Dir,
+		Env: pgEnv(password),
+	}); err != nil {
+		return fmt.Errorf("replace database %s: %w", database, err)
 	}
 	if err := c.Runner.Run(ctx, runner.Command{
 		Name: "docker",

@@ -101,6 +101,7 @@ func TestValidateRejects(t *testing.T) {
 		{name: "dump path traversal", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\n    file: ../x.dump\n"},
 		{name: "undigested verify image", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\nverify:\n  image: postgres:18\n"},
 		{name: "mutating smoke sql", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\n    smoke_sql:\n      - DELETE FROM users\n"},
+		{name: "with delete smoke sql", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\n    smoke_sql:\n      - WITH x AS (DELETE FROM users RETURNING *) SELECT count(*) FROM x\n"},
 		{name: "bundle path escape", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\nbundle:\n  enabled: true\n  paths:\n    - ../secret\n"},
 	}
 	for _, tt := range tests {
@@ -181,6 +182,12 @@ func TestSmokeSQLAndQuoting(t *testing.T) {
 	}
 	if err := ValidSmokeSQL("DELETE FROM users"); err == nil {
 		t.Fatal("expected mutating SQL to be rejected")
+	}
+	if err := ValidSmokeSQL("WITH x AS (DELETE FROM users RETURNING *) SELECT count(*) FROM x"); err == nil {
+		t.Fatal("expected a mutating WITH query to be rejected")
+	}
+	if err := ValidSmokeSQL("WITH x AS (SELECT 1) SELECT * FROM x"); err != nil {
+		t.Fatal(err)
 	}
 	if got := QuoteIdent(`users`); got != `"users"` {
 		t.Errorf("QuoteIdent = %q", got)

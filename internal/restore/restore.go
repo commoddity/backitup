@@ -109,11 +109,7 @@ func Execute(ctx context.Context, cfg *config.Config, client *docker.Client, sna
 		if cfg.IsLiveDatabase(db) {
 			return fmt.Errorf("refusing to restore into live database %q", db)
 		}
-		path, err := safepath.Join(snapshotDir, e.File)
-		if err != nil {
-			return err
-		}
-		f, err := os.Open(path)
+		f, err := safepath.Open(snapshotDir, e.File)
 		if err != nil {
 			return err
 		}
@@ -184,37 +180,25 @@ func selected(names []string, target string) bool {
 
 func extractBundle(snapshotDir string, b *manifest.Bundle, dest string) error {
 	for _, f := range b.Files {
-		src, err := safepath.Join(snapshotDir, f.Path)
+		in, err := safepath.Open(snapshotDir, f.Path)
 		if err != nil {
-			return err
-		}
-		if err := safepath.RefuseSymlink(src); err != nil {
 			return err
 		}
 		rel, err := filepath.Rel("config", f.Path)
 		if err != nil {
-			return err
-		}
-		out, err := safepath.Join(dest, rel)
-		if err != nil {
-			return err
-		}
-		if err := os.MkdirAll(filepath.Dir(out), 0o750); err != nil {
-			return err
-		}
-		in, err := os.Open(src)
-		if err != nil {
+			in.Close()
 			return err
 		}
 		mode := os.FileMode(0o640)
 		if f.Secret {
 			mode = 0o600
 		}
-		fh, err := os.OpenFile(out, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+		fh, err := safepath.Create(dest, rel, mode)
 		if err != nil {
 			in.Close()
 			return err
 		}
+		out := fh.Name()
 		if _, err := io.Copy(fh, in); err != nil {
 			fh.Close()
 			in.Close()
