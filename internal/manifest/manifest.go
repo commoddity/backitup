@@ -35,27 +35,43 @@ const (
 
 // Manifest is the snapshot's index.
 type Manifest struct {
-	FormatVersion int       `json:"format_version"`
-	ToolVersion   string    `json:"tool_version"`
-	CreatedAt     time.Time `json:"created_at"`
-	Host          string    `json:"host"`
-	Project       string    `json:"project"`
-	Bucket        string    `json:"bucket"`
-	Targets       []Entry   `json:"targets"`
-	Bundle        *Bundle   `json:"bundle,omitempty"`
-	Verify        *Verify   `json:"verify,omitempty"`
+	FormatVersion int          `json:"format_version"`
+	ToolVersion   string       `json:"tool_version"`
+	CreatedAt     time.Time    `json:"created_at"`
+	Host          string       `json:"host"`
+	Project       string       `json:"project"`
+	Bucket        string       `json:"bucket"`
+	Targets       []Entry      `json:"targets"`
+	SQLite        []SQLiteFile `json:"sqlite,omitempty"`
+	Bundle        *Bundle      `json:"bundle,omitempty"`
+	Verify        *Verify      `json:"verify,omitempty"`
 }
 
 // Entry is one database dump.
 type Entry struct {
-	Name       string `json:"name"`
-	Database   string `json:"database"`
-	File       string `json:"file"`
-	SizeBytes  int64  `json:"size_bytes"`
-	SHA256     string `json:"sha256"`
-	ServerVer  string `json:"server_version,omitempty"`
-	PgDumpVer  string `json:"pg_dump_version,omitempty"`
-	Extensions string `json:"extensions,omitempty"`
+	Name       string           `json:"name"`
+	Database   string           `json:"database"`
+	File       string           `json:"file"`
+	SizeBytes  int64            `json:"size_bytes"`
+	SHA256     string           `json:"sha256"`
+	ServerVer  string           `json:"server_version,omitempty"`
+	PgDumpVer  string           `json:"pg_dump_version,omitempty"`
+	Extensions string           `json:"extensions,omitempty"`
+	RowCounts  map[string]int64 `json:"row_counts,omitempty"`
+}
+
+// SQLiteFile is one consistent SQLite copy stored in the snapshot.
+type SQLiteFile struct {
+	Name      string           `json:"name"`
+	Volume    string           `json:"volume,omitempty"`
+	Path      string           `json:"path,omitempty"`
+	File      string           `json:"file"`
+	Dest      string           `json:"dest"`
+	Secret    bool             `json:"secret"`
+	SizeBytes int64            `json:"size_bytes"`
+	SHA256    string           `json:"sha256"`
+	Mode      string           `json:"mode"`
+	RowCounts map[string]int64 `json:"row_counts,omitempty"`
 }
 
 // Bundle is one file or directory copied into the snapshot.
@@ -82,10 +98,19 @@ type Verify struct {
 	Failures  int            `json:"failures"`
 	Messages  []string       `json:"messages,omitempty"`
 	Results   []TargetResult `json:"results,omitempty"`
+	SQLite    []SQLiteResult `json:"sqlite,omitempty"`
 }
 
 // TargetResult is one target's restore proof.
 type TargetResult struct {
+	Name   string           `json:"name"`
+	Status Status           `json:"status"`
+	Rows   map[string]int64 `json:"rows,omitempty"`
+	Detail string           `json:"detail,omitempty"`
+}
+
+// SQLiteResult is one SQLite copy's verify proof.
+type SQLiteResult struct {
 	Name   string           `json:"name"`
 	Status Status           `json:"status"`
 	Rows   map[string]int64 `json:"rows,omitempty"`
@@ -169,6 +194,23 @@ func VerifyEntry(dir string, e Entry) error {
 	}
 	if sum != e.SHA256 {
 		return fmt.Errorf("%s: checksum %s does not match recorded %s", e.File, sum, e.SHA256)
+	}
+	return nil
+}
+
+// VerifySQLite checks that every SQLite copy still matches its recorded checksum.
+func VerifySQLite(dir string, files []SQLiteFile) error {
+	for _, f := range files {
+		sum, size, err := ChecksumUnder(dir, f.Dest)
+		if err != nil {
+			return err
+		}
+		if size != f.SizeBytes {
+			return fmt.Errorf("%s: size %d does not match recorded %d", f.Dest, size, f.SizeBytes)
+		}
+		if sum != f.SHA256 {
+			return fmt.Errorf("%s: checksum %s does not match recorded %s", f.Dest, sum, f.SHA256)
+		}
 	}
 	return nil
 }

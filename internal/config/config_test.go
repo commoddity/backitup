@@ -103,6 +103,11 @@ func TestValidateRejects(t *testing.T) {
 		{name: "mutating smoke sql", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\n    smoke_sql:\n      - DELETE FROM users\n"},
 		{name: "with delete smoke sql", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\n    smoke_sql:\n      - WITH x AS (DELETE FROM users RETURNING *) SELECT count(*) FROM x\n"},
 		{name: "bundle path escape", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\nbundle:\n  enabled: true\n  paths:\n    - ../secret\n"},
+		{name: "storage archive", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\nstorage:\n  archive: false\n"},
+		{name: "sqlite path escape", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\nsqlite:\n  - name: auth\n    path: ../outside\n    file: auth.db\n"},
+		{name: "sqlite absolute path", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\nsqlite:\n  - name: auth\n    path: /var/lib/auth\n    file: auth.db\n"},
+		{name: "sqlite volume and path", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\nsqlite:\n  - name: auth\n    volume: auth-data\n    path: data\n    file: auth.db\n"},
+		{name: "sqlite file escape", body: "project: demo\ncompose:\n  dir: .\ntargets:\n  - name: a\n    database: a\nsqlite:\n  - name: auth\n    volume: auth-data\n    file: ../auth.db\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -152,6 +157,7 @@ targets:
 }
 
 func TestPostgresPasswordMissing(t *testing.T) {
+	t.Setenv("POSTGRES_PASSWORD", "")
 	cfg, _, err := Load(writeConfig(t, validYAML))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -194,6 +200,31 @@ func TestSmokeSQLAndQuoting(t *testing.T) {
 	}
 	if got := QuoteLiteral(`o'reilly`); got != `'o''reilly'` {
 		t.Errorf("QuoteLiteral = %q", got)
+	}
+}
+
+func TestLoadSQLiteDefaults(t *testing.T) {
+	body := `project: demo
+compose:
+  dir: .
+targets:
+  - name: app
+    database: appdb
+sqlite:
+  - name: auth
+    volume: auth-data
+    file: auth.db
+    required_tables: [users]
+`
+	cfg, _, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SQLite[0].Dest != filepath.Join("sqlite", "auth.db") {
+		t.Errorf("dest = %q", cfg.SQLite[0].Dest)
+	}
+	if !cfg.SQLite[0].IsSecret() {
+		t.Error("sqlite copies should default to secret")
 	}
 }
 

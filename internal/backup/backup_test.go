@@ -40,6 +40,8 @@ func (f *fakeRunner) Output(ctx context.Context, cmd runner.Command) ([]byte, er
 		return []byte("18.7\n"), nil
 	case strings.Contains(joined, "pg_extension"):
 		return []byte("pg_search 0.27.1, vector 0.8.6\n"), nil
+	case strings.Contains(joined, "count(*)"):
+		return []byte("3\n"), nil
 	}
 	for db, body := range f.dumps {
 		if strings.Contains(joined, "-d "+db) && strings.Contains(joined, "pg_dump") {

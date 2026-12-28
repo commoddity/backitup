@@ -20,8 +20,28 @@ targets:
       - pg_trgm
     required_tables:
       - users
+    inventory_tables:
+      - sessions
     min_rows:
       users: 1
+    smoke_sql:
+      - SELECT count(*) FROM users;
+
+# Optional SQLite copies from a Compose named volume or a bind path under
+# compose.dir. The copy uses VACUUM INTO so a live WAL database is consistent.
+# sqlite_helper_image is required only when a named volume's mountpoint is not
+# readable by the backup user. The image must provide sqlite3 on PATH.
+# sqlite_helper_image: sqlite:3.46.1@sha256:0000000000000000000000000000000000000000000000000000000000000000
+sqlite:
+  - name: auth
+    volume: my-stack-auth-data
+    file: auth.db
+    required_tables:
+      - users
+      - clients
+    min_rows:
+      users: 1
+      clients: 1
     smoke_sql:
       - SELECT count(*) FROM users;
 
@@ -45,8 +65,20 @@ storage:
   snapshots_dir: backup/data/snapshots
   status_file: backup/data/status.json
   log_file: backup/data/backup.log
-  archive: false
 
+# daily_keep keeps the newest verified snapshot of each UTC day.
+# weekly_keep keeps the newest verified snapshot of each ISO week.
+# intraday_keep, when set, also keeps the newest N verified snapshots.
+# A snapshot survives if any enabled rule keeps it. Leave intraday_keep unset
+# to keep the 0.1.1 daily-bucket behaviour.
 retention:
   daily_keep: 7
   weekly_keep: 4
+  # intraday_keep: 14
+
+# Remote mode replaces compose: with remote: to dump over SSH; the fields are
+# host, dir, identity, env_file, db_service, postgres_user, password_env and
+# ssh_port, described under "Backing up a remote stack" in the README.
+
+# alert:
+#   on_failure: ./alert.sh   # BACKITUP_RESULT and BACKITUP_DETAIL are exported

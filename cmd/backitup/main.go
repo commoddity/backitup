@@ -19,6 +19,7 @@ import (
 	"github.com/commoddity/backitup/internal/config"
 	"github.com/commoddity/backitup/internal/docker"
 	"github.com/commoddity/backitup/internal/manifest"
+	"github.com/commoddity/backitup/internal/remote"
 	"github.com/commoddity/backitup/internal/restore"
 	"github.com/commoddity/backitup/internal/retention"
 	"github.com/commoddity/backitup/internal/runner"
@@ -75,11 +76,11 @@ func usage(w io.Writer) {
 Usage:
   backitup backup  --config PATH [--targets a,b] [--skip-verify] [--skip-bundle] [--skip-prune]
   backitup verify  --config PATH [SNAPSHOT|--snapshot DIR] [--keep-container]
-  backitup restore --config PATH --snapshot DIR [--targets a,b] [--bundle]
-                   [--target-db NAME] [--apply-config] [--bundle-dest DIR]
+  backitup restore --config PATH --snapshot DIR [--targets a,b] [--sqlite a,b] [--bundle]
+                   [--target-db NAME] [--sqlite-dest DIR] [--apply-config] [--bundle-dest DIR]
   backitup prune   --config PATH [--dry-run]
   backitup list    --config PATH
-  backitup status  --config PATH
+  backitup status  --config PATH [--check] [--max-age 14h]
   backitup version
 `)
 }
@@ -88,6 +89,7 @@ type common struct {
 	configPath string
 	cfg        *config.Config
 	client     *docker.Client
+	source     backup.Source
 	log        *LogWriter
 }
 
@@ -103,10 +105,16 @@ func load(ctx context.Context, configPath string, stdout, stderr io.Writer) (*co
 	if err != nil {
 		return nil, err
 	}
+	local := docker.New(runner.Exec{}, cfg)
+	var source backup.Source = local
+	if cfg.Remote.Enabled() {
+		source = remote.New(runner.Exec{}, cfg)
+	}
 	return &common{
 		configPath: configPath,
 		cfg:        cfg,
-		client:     docker.New(runner.Exec{}, cfg),
+		client:     local,
+		source:     source,
 		log:        lw,
 	}, nil
 }
@@ -132,7 +140,7 @@ func runBackup(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	st := status.New(c.cfg.Storage.StatusFile)
 	run := status.Run{StartedAt: started, Command: "backup", Result: "failed"}
 
-	result, err := backup.Run(ctx, c.cfg, c.client, backup.Options{
+	result, err := backup.Run(ctx, c.cfg, c.source, backup.Options{
 		Targets:     splitList(*targets),
 		SkipBundle:  *skipBundle,
 		ToolVersion: Version,
@@ -141,6 +149,7 @@ func runBackup(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		run.FinishedAt = time.Now().UTC()
 		run.Message = err.Error()
 		_ = st.Write(status.Report{ToolVersion: Version, LastRun: run})
+		alertOnFailure(c.cfg, "backup: "+err.Error(), c.log)
 		return err
 	}
 	run.SnapshotID = filepath.Base(result.Dir)
@@ -155,6 +164,7 @@ func runBackup(ctx context.Context, args []string, stdout, stderr io.Writer) err
 			run.FinishedAt = time.Now().UTC()
 			run.Message = "verify: " + err.Error()
 			_ = st.Write(status.Report{ToolVersion: Version, LastRun: run})
+			alertOnFailure(c.cfg, "verify: "+err.Error(), c.log)
 			return err
 		}
 		run.Verify = &status.Verify{Status: string(vr.Status), Passes: vr.Passes, Failures: vr.Failures, Messages: vr.Messages}
@@ -168,6 +178,7 @@ func runBackup(ctx context.Context, args []string, stdout, stderr io.Writer) err
 			run.FinishedAt = time.Now().UTC()
 			run.Message = "verify failed"
 			_ = st.Write(status.Report{ToolVersion: Version, LastRun: run})
+			alertOnFailure(c.cfg, fmt.Sprintf("verify failed: %d check(s)", vr.Failures), c.log)
 			return fmt.Errorf("verify failed: %d check(s) failed", vr.Failures)
 		}
 	}
@@ -265,8 +276,10 @@ func runRestore(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	configPath := fs.String("config", "", "path to the config file")
 	snapshot := fs.String("snapshot", "", "snapshot directory")
 	targets := fs.String("targets", "", "comma-separated target names (default: all)")
+	sqliteNames := fs.String("sqlite", "", "comma-separated sqlite target names (default: all, unless --targets is set)")
 	bundle := fs.Bool("bundle", false, "restore the file bundle")
 	targetDB := fs.String("target-db", "", "restore into this scratch database; with multiple targets each database is NAME_target")
+	sqliteDest := fs.String("sqlite-dest", "", "directory for restored sqlite files")
 	applyConfig := fs.Bool("apply-config", false, "write the bundle over the live stack directory")
 	bundleDest := fs.String("bundle-dest", "", "directory for the extracted bundle")
 	dryRun := fs.Bool("dry-run", false, "print the plan and stop")
@@ -288,8 +301,10 @@ func runRestore(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	opts := restore.Options{
 		Targets:     splitList(*targets),
+		SQLite:      splitList(*sqliteNames),
 		Bundle:      *bundle,
 		TargetDB:    *targetDB,
+		SQLiteDest:  *sqliteDest,
 		ApplyConfig: *applyConfig,
 		BundleDest:  *bundleDest,
 	}
@@ -357,7 +372,7 @@ func runList(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		if m.Verify != nil {
 			verified = string(m.Verify.Status)
 		}
-		fmt.Fprintf(stdout, "%s  %s  %d target(s)\n", e.Name(), verified, len(m.Targets))
+		fmt.Fprintf(stdout, "%s  %s  %d target(s)  %d sqlite\n", e.Name(), verified, len(m.Targets), len(m.SQLite))
 	}
 	return nil
 }
@@ -366,6 +381,8 @@ func runStatus(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	configPath := fs.String("config", "", "path to the config file")
+	check := fs.Bool("check", false, "exit 0 only when the last backup is fresh and verified")
+	maxAge := fs.Duration("max-age", 14*time.Hour, "maximum age of the last backup for --check")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -373,11 +390,27 @@ func runStatus(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if *check {
+		if err := status.Check(cfg.Storage.StatusFile, cfg.Storage.SnapshotsDir, *maxAge, time.Now().UTC()); err != nil {
+			return err
+		}
+		fmt.Fprintln(stdout, "ok")
+		return nil
+	}
 	r, err := status.Read(cfg.Storage.StatusFile)
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "updated: %s\n", r.UpdatedAt.Format(time.RFC3339))
+	if r.LastBackup != nil {
+		fmt.Fprintf(stdout, "last backup: %s at %s\n", r.LastBackup.Result, r.LastBackup.FinishedAt.Format(time.RFC3339))
+		if r.LastBackup.SnapshotID != "" {
+			fmt.Fprintf(stdout, "backup snapshot: %s\n", r.LastBackup.SnapshotID)
+		}
+		if r.LastBackup.Verify != nil {
+			fmt.Fprintf(stdout, "backup verify: %s (%d passed, %d failed)\n", r.LastBackup.Verify.Status, r.LastBackup.Verify.Passes, r.LastBackup.Verify.Failures)
+		}
+	}
 	fmt.Fprintf(stdout, "last run: %s %s at %s\n", r.LastRun.Command, r.LastRun.Result, r.LastRun.FinishedAt.Format(time.RFC3339))
 	if r.LastRun.SnapshotID != "" {
 		fmt.Fprintf(stdout, "snapshot: %s\n", r.LastRun.SnapshotID)
@@ -396,11 +429,23 @@ func pruneSnapshots(cfg *config.Config, dryRun bool, log io.Writer) error {
 	if err != nil {
 		return err
 	}
-	policy := retention.Policy{DailyKeep: cfg.Retention.DailyKeep, WeeklyKeep: cfg.Retention.WeeklyKeep}
-	doomed := retention.Prune(snaps, policy, time.Now().UTC())
+	policy := retention.Policy{DailyKeep: cfg.Retention.DailyKeep, WeeklyKeep: cfg.Retention.WeeklyKeep, IntradayKeep: cfg.Retention.IntradayKeep}
+	decisions := retention.Plan(snaps, policy, time.Now().UTC())
+	var doomed []string
+	for _, d := range decisions {
+		if dryRun {
+			verb := "keep"
+			if !d.Keep {
+				verb = "prune"
+			}
+			fmt.Fprintf(log, "%s %s (%s)\n", verb, d.Snapshot.ID, d.Reason)
+		}
+		if !d.Keep {
+			doomed = append(doomed, d.Snapshot.ID)
+		}
+	}
 	for _, id := range doomed {
 		if dryRun {
-			fmt.Fprintf(log, "would prune %s\n", id)
 			continue
 		}
 		if !config.ValidSnapshotID(id) {
@@ -458,6 +503,7 @@ func recordVerify(cfg *config.Config, dir string, vr verify.Result) error {
 		Failures:  vr.Failures,
 		Messages:  vr.Messages,
 		Results:   vr.Targets,
+		SQLite:    vr.SQLite,
 	}
 	return manifest.Write(dir, m)
 }
@@ -491,4 +537,22 @@ func splitList(s string) []string {
 		}
 	}
 	return out
+}
+
+// alertOnFailure runs the configured command when a run fails.
+func alertOnFailure(cfg *config.Config, detail string, log io.Writer) {
+	command := strings.TrimSpace(cfg.Alert.OnFailure)
+	if command == "" {
+		return
+	}
+	cmd := runner.Command{
+		Name:   "/bin/sh",
+		Args:   []string{"-c", command},
+		Env:    runner.Environ("BACKITUP_RESULT=failed", "BACKITUP_DETAIL="+detail),
+		Stdout: log,
+		Stderr: log,
+	}
+	if err := (runner.Exec{}).Run(context.Background(), cmd); err != nil {
+		fmt.Fprintf(log, "alert: command failed: %v\n", err)
+	}
 }

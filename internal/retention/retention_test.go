@@ -117,3 +117,65 @@ func TestPruneEmpty(t *testing.T) {
 		t.Errorf("expected no prunes, got %v", got)
 	}
 }
+
+func TestDailyKeepDropsMorningSnapshotOnTheSameUTCDay(t *testing.T) {
+	morning := time.Date(2026, 12, 27, 8, 0, 1, 0, time.UTC)
+	evening := time.Date(2026, 12, 27, 20, 0, 1, 0, time.UTC)
+	snapshots := []Snapshot{
+		{ID: "20261227T200001Z", CreatedAt: evening, Verified: true},
+		{ID: "20261227T080001Z", CreatedAt: morning, Verified: true},
+	}
+	got := ids(Prune(snapshots, Policy{DailyKeep: 7, WeeklyKeep: 4}, evening))
+	if !got["20261227T080001Z"] {
+		t.Fatal("0.1.1 daily buckets keep only the newest verified snapshot of a UTC day")
+	}
+	if got["20261227T200001Z"] {
+		t.Fatal("evening snapshot should survive")
+	}
+}
+
+func TestIntradayKeepRetainsTwiceDailySnapshots(t *testing.T) {
+	var snapshots []Snapshot
+	for day := 21; day <= 27; day++ {
+		morning := time.Date(2026, 12, day, 8, 0, 1, 0, time.UTC)
+		evening := time.Date(2026, 12, day, 20, 0, 1, 0, time.UTC)
+		snapshots = append(snapshots,
+			Snapshot{ID: morning.Format("20060102T150405Z"), CreatedAt: morning, Verified: true},
+			Snapshot{ID: evening.Format("20060102T150405Z"), CreatedAt: evening, Verified: true},
+		)
+	}
+	policy := Policy{DailyKeep: 7, WeeklyKeep: 4, IntradayKeep: 14}
+	pruned := ids(Prune(snapshots, policy, time.Date(2026, 12, 27, 20, 0, 1, 0, time.UTC)))
+	if pruned["20261227T080001Z"] || pruned["20261227T200001Z"] {
+		t.Fatalf("intraday keep dropped a same-day restore point: %v", pruned)
+	}
+	if len(pruned) != 0 {
+		t.Fatalf("expected 14 twice-daily snapshots to survive, pruned %v", pruned)
+	}
+
+	decisions := Plan(snapshots, policy, time.Date(2026, 12, 27, 20, 0, 1, 0, time.UTC))
+	found := false
+	for _, d := range decisions {
+		if d.Snapshot.ID == "20261227T080001Z" {
+			found = true
+			if !d.Keep || d.Reason != "intraday retention" {
+				t.Errorf("morning decision = %+v", d)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("morning snapshot missing from the plan")
+	}
+}
+
+func TestPlanDoomedReason(t *testing.T) {
+	snapshots := []Snapshot{
+		{ID: "newest", CreatedAt: day(2026, 1, 10), Verified: true},
+		{ID: "older", CreatedAt: day(2026, 1, 9), Verified: true},
+	}
+	for _, d := range Plan(snapshots, Policy{DailyKeep: 1, WeeklyKeep: 0}, day(2026, 1, 20)) {
+		if d.Snapshot.ID == "older" && (d.Keep || d.Reason != "outside retention") {
+			t.Errorf("older decision = %+v", d)
+		}
+	}
+}

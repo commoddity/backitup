@@ -14,6 +14,7 @@ import (
 type Report struct {
 	ToolVersion string    `json:"tool_version"`
 	UpdatedAt   time.Time `json:"updated_at"`
+	LastBackup  *Run      `json:"last_backup,omitempty"`
 	LastRun     Run       `json:"last_run"`
 }
 
@@ -56,10 +57,25 @@ func New(path string) *Store {
 	return &Store{path: path}
 }
 
-// Write replaces the status file.
+// Write replaces the status file. last_backup is preserved unless this write
+// is itself a backup, so a later verify, restore, or prune cannot hide the
+// last backup from a health check.
 func (s *Store) Write(r Report) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if existing, err := Read(s.path); err == nil {
+		if r.LastBackup == nil {
+			r.LastBackup = existing.LastBackup
+		}
+		if r.LastBackup == nil && existing.LastRun.Command == "backup" {
+			backup := existing.LastRun
+			r.LastBackup = &backup
+		}
+	}
+	if r.LastRun.Command == "backup" {
+		backup := r.LastRun
+		r.LastBackup = &backup
+	}
 	r.UpdatedAt = time.Now().UTC()
 	raw, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
@@ -108,5 +124,55 @@ func Read(path string) (Report, error) {
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return r, fmt.Errorf("parse status: %w", err)
 	}
+	if r.LastBackup == nil && r.LastRun.Command == "backup" {
+		backup := r.LastRun
+		r.LastBackup = &backup
+	}
 	return r, nil
+}
+
+// Check reports whether the last backup is fresh and verified. It reads only
+// the status file and the snapshot manifest.
+func Check(statusPath, snapshotsDir string, maxAge time.Duration, now time.Time) error {
+	r, err := Read(statusPath)
+	if err != nil {
+		return err
+	}
+	if r.LastBackup == nil {
+		return fmt.Errorf("no backup recorded")
+	}
+	b := r.LastBackup
+	if b.Result != "ok" {
+		if b.Result == "" {
+			return fmt.Errorf("last backup did not succeed")
+		}
+		return fmt.Errorf("last backup result is %s", b.Result)
+	}
+	if b.SnapshotID == "" {
+		return fmt.Errorf("last backup has no snapshot id")
+	}
+	finished := b.FinishedAt
+	if finished.IsZero() {
+		finished = b.StartedAt
+	}
+	if maxAge > 0 && now.Sub(finished) > maxAge {
+		return fmt.Errorf("last backup is older than %s", maxAge)
+	}
+	dir := filepath.Join(snapshotsDir, b.SnapshotID)
+	raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		return fmt.Errorf("last backup snapshot %s is missing", b.SnapshotID)
+	}
+	var m struct {
+		Verify *struct {
+			Status string `json:"status"`
+		} `json:"verify"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return fmt.Errorf("last backup snapshot %s has an unreadable manifest", b.SnapshotID)
+	}
+	if m.Verify == nil || m.Verify.Status != "ok" {
+		return fmt.Errorf("last backup snapshot %s is not verified", b.SnapshotID)
+	}
+	return nil
 }

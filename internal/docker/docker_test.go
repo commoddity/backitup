@@ -3,6 +3,8 @@ package docker
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -139,6 +141,27 @@ func (s *scriptRunner) Run(ctx context.Context, cmd runner.Command) error {
 
 func (s *scriptRunner) Output(ctx context.Context, cmd runner.Command) ([]byte, error) {
 	return []byte(s.output), nil
+}
+
+func TestInspectVolumeRejectsForeignProject(t *testing.T) {
+	c := New(&scriptRunner{output: `{"Name":"auth-data","Mountpoint":"/var/lib/docker/volumes/auth-data/_data","Labels":{"com.docker.compose.project":"other"}}`}, testConfig(3, 3))
+	if _, err := c.InspectVolume(context.Background(), "auth-data"); err == nil {
+		t.Fatal("expected a foreign project volume to be refused")
+	}
+}
+
+func TestVolumeFileReadableRefusesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real.db")
+	if err := os.WriteFile(real, []byte("db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, filepath.Join(dir, "auth.db")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VolumeFileReadable(dir, "auth.db"); err == nil {
+		t.Fatal("expected a volume symlink to be refused")
+	}
 }
 
 func TestVerifyContainerNameIsUsedInCommands(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	"github.com/commoddity/backitup/internal/docker"
 	"github.com/commoddity/backitup/internal/manifest"
 	"github.com/commoddity/backitup/internal/safepath"
+	"github.com/commoddity/backitup/internal/sqlite"
 )
 
 // Options controls one verify run.
@@ -29,6 +30,7 @@ type Result struct {
 	Failures  int
 	Messages  []string
 	Targets   []manifest.TargetResult
+	SQLite    []manifest.SQLiteResult
 	Container string
 }
 
@@ -53,6 +55,9 @@ func Run(ctx context.Context, cfg *config.Config, client *docker.Client, snapsho
 		}
 	}
 	if err := manifest.VerifyBundle(snapshotDir, m.Bundle); err != nil {
+		return res, err
+	}
+	if err := manifest.VerifySQLite(snapshotDir, m.SQLite); err != nil {
 		return res, err
 	}
 	fmt.Fprintf(log, "integrity ok for %d target(s)\n", len(m.Targets))
@@ -102,6 +107,11 @@ func Run(ctx context.Context, cfg *config.Config, client *docker.Client, snapsho
 		res.Targets = append(res.Targets, tr)
 	}
 
+	for _, e := range m.SQLite {
+		sr := verifySQLite(cfg, snapshotDir, e, log, &res)
+		res.SQLite = append(res.SQLite, sr)
+	}
+
 	if res.Failures > 0 {
 		res.Status = manifest.StatusFailed
 		return res, nil
@@ -126,6 +136,19 @@ func requireCompleteSnapshot(cfg *config.Config, m manifest.Manifest) error {
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("snapshot is missing configured target(s): %s", strings.Join(missing, ", "))
+	}
+	haveSQLite := map[string]bool{}
+	for _, e := range m.SQLite {
+		haveSQLite[e.Name] = true
+	}
+	var missingSQLite []string
+	for _, t := range cfg.SQLite {
+		if !haveSQLite[t.Name] {
+			missingSQLite = append(missingSQLite, t.Name)
+		}
+	}
+	if len(missingSQLite) > 0 {
+		return fmt.Errorf("snapshot is missing configured sqlite target(s): %s", strings.Join(missingSQLite, ", "))
 	}
 	return nil
 }
@@ -176,27 +199,62 @@ func verifyTarget(ctx context.Context, cfg *config.Config, container *docker.Ver
 		res.Passes++
 	}
 
-	for table, min := range t.MinRows {
+	countTable := func(table string) (int64, bool) {
+		if n, ok := tr.Rows[table]; ok {
+			return n, true
+		}
 		got, err := container.Query(ctx, db, "SELECT count(*) FROM "+config.QuoteIdent(table)+";")
 		if err != nil {
 			tr.Detail = fmt.Sprintf("count %s: %v", table, err)
 			res.Failures++
-			return tr
+			return 0, false
 		}
 		n, convErr := strconv.ParseInt(strings.TrimSpace(got), 10, 64)
 		if convErr != nil {
 			tr.Detail = fmt.Sprintf("count %s: unexpected %q", table, got)
 			res.Failures++
-			return tr
+			return 0, false
 		}
 		tr.Rows[table] = n
+		return n, true
+	}
+
+	for table, min := range t.MinRows {
+		n, ok := countTable(table)
+		if !ok {
+			return tr
+		}
 		if n < min {
 			tr.Detail = fmt.Sprintf("table %s has %d rows, want at least %d", table, n, min)
 			res.Failures++
 			return tr
 		}
 		res.Passes++
-		fmt.Fprintf(log, "  %s: %d rows\n", table, n)
+	}
+
+	tables := config.InventoryTables(t.RequiredTables, t.InventoryTables, t.MinRows)
+	for _, table := range tables {
+		n, ok := countTable(table)
+		if !ok {
+			return tr
+		}
+		dump, haveDump := e.RowCounts[table]
+		if haveDump {
+			tol := config.CountTolerance(table, t.CountTolerance, t.TableTolerance)
+			fmt.Fprintf(log, "  %s.%s: dump %d restored %d\n", e.Name, table, dump, n)
+			diff := n - dump
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > tol {
+				tr.Detail = fmt.Sprintf("table %s restored %d rows, dump recorded %d", table, n, dump)
+				res.Failures++
+				return tr
+			}
+			res.Passes++
+			continue
+		}
+		fmt.Fprintf(log, "  %s.%s: %d rows\n", e.Name, table, n)
 	}
 
 	for i, q := range t.SmokeSQL {
@@ -215,6 +273,44 @@ func verifyTarget(ctx context.Context, cfg *config.Config, container *docker.Ver
 
 	tr.Status = manifest.StatusOK
 	return tr
+}
+
+func verifySQLite(cfg *config.Config, snapshotDir string, e manifest.SQLiteFile, log io.Writer, res *Result) manifest.SQLiteResult {
+	sr := manifest.SQLiteResult{Name: e.Name, Status: manifest.StatusFailed, Rows: map[string]int64{}}
+	t, ok := cfg.SQLiteTarget(e.Name)
+	if !ok {
+		sr.Detail = "sqlite target is no longer in the config"
+		res.Failures++
+		return sr
+	}
+	path, err := safepath.Join(snapshotDir, e.Dest)
+	if err != nil {
+		sr.Detail = err.Error()
+		res.Failures++
+		return sr
+	}
+	fmt.Fprintf(log, "checking sqlite %s\n", e.Name)
+	got := sqlite.Verify(path, sqlite.Check{
+		RequiredTables:  t.RequiredTables,
+		InventoryTables: t.InventoryTables,
+		MinRows:         t.MinRows,
+		SmokeSQL:        t.SmokeSQL,
+		DumpCounts:      e.RowCounts,
+		CountTolerance:  t.CountTolerance,
+		TableTolerance:  t.TableTolerance,
+	})
+	sr.Rows = got.Rows
+	for _, line := range got.Logs {
+		fmt.Fprintf(log, "  %s.%s\n", e.Name, line)
+	}
+	res.Passes += got.Passes
+	if got.Failures > 0 {
+		sr.Detail = got.Detail
+		res.Failures += got.Failures
+		return sr
+	}
+	sr.Status = manifest.StatusOK
+	return sr
 }
 
 func sanitize(name string) string {

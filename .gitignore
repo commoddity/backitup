@@ -10,3 +10,6 @@
 
 # Operator-private term lists (see README); never tracked.
 /.private/
+
+# Local Cursor rules and editor state
+/.cursor/

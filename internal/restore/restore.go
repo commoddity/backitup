@@ -18,8 +18,10 @@ import (
 // Options controls one restore.
 type Options struct {
 	Targets     []string
+	SQLite      []string
 	Bundle      bool
 	TargetDB    string
+	SQLiteDest  string
 	ApplyConfig bool
 	BundleDest  string
 }
@@ -62,6 +64,20 @@ func PlanRestore(cfg *config.Config, snapshotDir string, opts Options) (Plan, er
 			Detail: fmt.Sprintf("%s into database %q on the %q stack", e.File, db, cfg.Project),
 		})
 	}
+	for _, e := range selectedSQLite(m, opts.SQLite, opts.Targets) {
+		if err := manifest.VerifySQLite(snapshotDir, []manifest.SQLiteFile{e}); err != nil {
+			return plan, err
+		}
+		dest := opts.SQLiteDest
+		if dest == "" {
+			dest = filepath.Join(filepath.Dir(cfg.Storage.SnapshotsDir), "restore-sqlite", filepath.Base(snapshotDir))
+		}
+		plan.Steps = append(plan.Steps, Step{
+			Target: e.Name,
+			Action: "restore sqlite",
+			Detail: fmt.Sprintf("%s into %s", e.Dest, filepath.Join(dest, filepath.Base(e.Dest))),
+		})
+	}
 	if opts.Bundle && m.Bundle != nil {
 		if err := manifest.VerifyBundle(snapshotDir, m.Bundle); err != nil {
 			return plan, err
@@ -96,14 +112,21 @@ func Execute(ctx context.Context, cfg *config.Config, client *docker.Client, sna
 	if err != nil {
 		return err
 	}
-	if opts.TargetDB == "" {
+	selectedEntries := selectedTargets(m, opts.Targets)
+	sqliteEntries := selectedSQLite(m, opts.SQLite, opts.Targets)
+	if len(selectedEntries) > 0 && opts.TargetDB == "" {
 		return fmt.Errorf("refusing to restore into live databases: pass --target-db NAME to restore into a scratch database")
+	}
+	if len(sqliteEntries) > 0 && opts.SQLiteDest == "" {
+		return fmt.Errorf("refusing to restore sqlite onto a live volume: pass --sqlite-dest DIR to restore into a scratch directory")
+	}
+	if len(selectedEntries) == 0 && len(sqliteEntries) == 0 && !(opts.Bundle && m.Bundle != nil) {
+		return fmt.Errorf("nothing selected to restore")
 	}
 	if err := client.CheckProject(ctx); err != nil {
 		return err
 	}
 
-	selectedEntries := selectedTargets(m, opts.Targets)
 	for _, e := range selectedEntries {
 		db := destinationDB(opts.TargetDB, e, len(selectedEntries))
 		if cfg.IsLiveDatabase(db) {
@@ -117,6 +140,16 @@ func Execute(ctx context.Context, cfg *config.Config, client *docker.Client, sna
 		err = client.RestoreInto(ctx, db, f)
 		f.Close()
 		if err != nil {
+			return err
+		}
+	}
+
+	if len(sqliteEntries) > 0 {
+		if err := refuseLiveSQLiteDest(ctx, cfg, client, opts.SQLiteDest, sqliteEntries); err != nil {
+			return err
+		}
+		fmt.Fprintf(log, "restoring sqlite into %s\n", opts.SQLiteDest)
+		if err := extractSQLite(snapshotDir, sqliteEntries, opts.SQLiteDest); err != nil {
 			return err
 		}
 	}
@@ -137,6 +170,103 @@ func Execute(ctx context.Context, cfg *config.Config, client *docker.Client, sna
 
 	for _, s := range plan.Steps {
 		fmt.Fprintf(log, "planned: %s %s (%s)\n", s.Target, s.Action, s.Detail)
+	}
+	return nil
+}
+
+func selectedSQLite(m manifest.Manifest, sqliteNames, targetNames []string) []manifest.SQLiteFile {
+	if len(sqliteNames) == 0 && len(targetNames) > 0 {
+		return nil
+	}
+	var out []manifest.SQLiteFile
+	for _, e := range m.SQLite {
+		if selected(sqliteNames, e.Name) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func refuseLiveSQLiteDest(ctx context.Context, cfg *config.Config, client *docker.Client, dest string, entries []manifest.SQLiteFile) error {
+	abs, err := filepath.Abs(dest)
+	if err != nil {
+		return err
+	}
+	clean := filepath.Clean(abs)
+	for _, t := range cfg.SQLite {
+		if t.Path != "" {
+			live, err := safepath.Join(cfg.Compose.Dir, t.Path)
+			if err != nil {
+				continue
+			}
+			info, err := os.Lstat(live)
+			if err == nil && !info.IsDir() {
+				live = filepath.Dir(live)
+			}
+			if pathWithin(clean, live) || pathWithin(live, clean) {
+				return fmt.Errorf("refusing to restore sqlite into live path %q", live)
+			}
+		}
+		if t.Volume != "" && client != nil {
+			vol, err := client.InspectVolume(ctx, t.Volume)
+			if err != nil {
+				return err
+			}
+			if vol.Mountpoint != "" && (pathWithin(clean, vol.Mountpoint) || pathWithin(vol.Mountpoint, clean)) {
+				return fmt.Errorf("refusing to restore sqlite into live volume %q", t.Volume)
+			}
+		}
+	}
+	for _, e := range entries {
+		for _, t := range cfg.SQLite {
+			if t.Name == e.Name && t.Volume != "" && filepath.Base(clean) == t.Volume {
+				return fmt.Errorf("refusing to restore sqlite into live volume %q", t.Volume)
+			}
+		}
+	}
+	return nil
+}
+
+func pathWithin(path, base string) bool {
+	path = filepath.Clean(path)
+	base = filepath.Clean(base)
+	if path == base {
+		return true
+	}
+	return strings.HasPrefix(path, base+string(os.PathSeparator))
+}
+
+func extractSQLite(snapshotDir string, files []manifest.SQLiteFile, dest string) error {
+	if err := os.MkdirAll(dest, 0o750); err != nil {
+		return err
+	}
+	for _, f := range files {
+		in, err := safepath.Open(snapshotDir, f.Dest)
+		if err != nil {
+			return err
+		}
+		mode := os.FileMode(0o640)
+		if f.Secret {
+			mode = 0o600
+		}
+		fh, err := safepath.Create(dest, filepath.Base(f.Dest), mode)
+		if err != nil {
+			in.Close()
+			return err
+		}
+		out := fh.Name()
+		if _, err := io.Copy(fh, in); err != nil {
+			fh.Close()
+			in.Close()
+			return err
+		}
+		in.Close()
+		if err := fh.Close(); err != nil {
+			return err
+		}
+		if err := os.Chmod(out, mode); err != nil {
+			return err
+		}
 	}
 	return nil
 }

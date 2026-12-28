@@ -14,6 +14,7 @@ import (
 	"github.com/commoddity/backitup/internal/docker"
 	"github.com/commoddity/backitup/internal/manifest"
 	"github.com/commoddity/backitup/internal/safepath"
+	"github.com/commoddity/backitup/internal/sqlite"
 )
 
 // Options controls one backup run.
@@ -31,13 +32,13 @@ type Result struct {
 }
 
 // Run writes the dumps and bundle into a fresh snapshot directory.
-func Run(ctx context.Context, cfg *config.Config, client *docker.Client, opts Options, log io.Writer) (Result, error) {
+func Run(ctx context.Context, cfg *config.Config, client Source, opts Options, log io.Writer) (Result, error) {
 	var res Result
 	selected, err := selectTargets(cfg, opts.Targets)
 	if err != nil {
 		return res, err
 	}
-	password, err := cfg.PostgresPassword()
+	password, err := client.Password()
 	if err != nil {
 		return res, err
 	}
@@ -100,6 +101,20 @@ func Run(ctx context.Context, cfg *config.Config, client *docker.Client, opts Op
 		m.Targets = append(m.Targets, entry)
 	}
 
+	if len(cfg.SQLite) > 0 {
+		local, ok := client.(*docker.Client)
+		if !ok {
+			return res, fmt.Errorf("sqlite targets need a local Compose project; none are supported in remote mode")
+		}
+		for _, t := range cfg.SQLite {
+			entry, err := copySQLite(ctx, cfg, local, t, dir, log)
+			if err != nil {
+				return res, err
+			}
+			m.SQLite = append(m.SQLite, entry)
+		}
+	}
+
 	if cfg.Bundle.Enabled && !opts.SkipBundle {
 		bundle, warnings, err := writeBundle(cfg, dir)
 		if err != nil {
@@ -149,7 +164,7 @@ func selectTargets(cfg *config.Config, names []string) ([]config.Target, error) 
 	return selected, nil
 }
 
-func dumpTarget(ctx context.Context, cfg *config.Config, client *docker.Client, t config.Target, dir, password, pgDumpVer, serverVer string, log io.Writer) (manifest.Entry, error) {
+func dumpTarget(ctx context.Context, cfg *config.Config, client Source, t config.Target, dir, password, pgDumpVer, serverVer string, log io.Writer) (manifest.Entry, error) {
 	entry := manifest.Entry{
 		Name:      t.Name,
 		Database:  t.Database,
@@ -203,8 +218,168 @@ func dumpTarget(ctx context.Context, cfg *config.Config, client *docker.Client, 
 	if ext, err := client.Extensions(ctx, t.Database); err == nil {
 		entry.Extensions = ext
 	}
+	counts, err := dumpRowCounts(ctx, client, t, log)
+	if err != nil {
+		return entry, err
+	}
+	entry.RowCounts = counts
 	fmt.Fprintf(log, "  %s: %d bytes, sha256 %s\n", entry.File, size, sum)
 	return entry, nil
+}
+
+func dumpRowCounts(ctx context.Context, client Source, t config.Target, log io.Writer) (map[string]int64, error) {
+	tables := config.InventoryTables(t.RequiredTables, t.InventoryTables, t.MinRows)
+	if len(tables) == 0 {
+		return nil, nil
+	}
+	counts := make(map[string]int64, len(tables))
+	for _, table := range tables {
+		n, err := client.TableCount(ctx, t.Database, table)
+		if err != nil {
+			return nil, err
+		}
+		counts[table] = n
+		fmt.Fprintf(log, "  %s.%s: %d rows\n", t.Name, table, n)
+	}
+	return counts, nil
+}
+
+func copySQLite(ctx context.Context, cfg *config.Config, client *docker.Client, t config.SQLiteTarget, dir string, log io.Writer) (manifest.SQLiteFile, error) {
+	entry := manifest.SQLiteFile{
+		Name:   t.Name,
+		Volume: t.Volume,
+		Path:   t.Path,
+		File:   t.File,
+		Dest:   t.Dest,
+		Secret: t.IsSecret(),
+	}
+	dest, err := safepath.Join(dir, t.Dest)
+	if err != nil {
+		return entry, fmt.Errorf("sqlite %s: %w", t.Name, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
+		return entry, fmt.Errorf("create sqlite dir: %w", err)
+	}
+
+	fmt.Fprintf(log, "copying sqlite %s\n", t.Name)
+	src, err := resolveSQLiteSource(ctx, cfg, client, t)
+	if err != nil {
+		return entry, err
+	}
+	tmpDir := filepath.Dir(dest)
+	tmp, err := os.CreateTemp(tmpDir, "."+filepath.Base(t.Dest)+".*")
+	if err != nil {
+		return entry, fmt.Errorf("create temp sqlite: %w", err)
+	}
+	tmpName := tmp.Name()
+	tmp.Close()
+	_ = os.Remove(tmpName)
+	defer os.Remove(tmpName)
+
+	if src.hostPath != "" {
+		if err := sqlite.Backup(src.hostPath, tmpName); err != nil {
+			return entry, fmt.Errorf("sqlite %s: %w", t.Name, err)
+		}
+	} else {
+		if err := client.VacuumVolumeSQLite(ctx, t.Volume, t.File, tmpDir, filepath.Base(tmpName)); err != nil {
+			return entry, err
+		}
+	}
+
+	mode := os.FileMode(0o640)
+	if t.IsSecret() {
+		mode = 0o600
+	}
+	if err := os.Chmod(tmpName, mode); err != nil {
+		return entry, fmt.Errorf("chmod sqlite %s: %w", t.Name, err)
+	}
+	if err := os.Rename(tmpName, dest); err != nil {
+		return entry, fmt.Errorf("place sqlite %s: %w", t.Name, err)
+	}
+
+	sum, size, err := manifest.Checksum(dest)
+	if err != nil {
+		return entry, err
+	}
+	if size == 0 {
+		return entry, fmt.Errorf("sqlite %s is empty", t.Name)
+	}
+	entry.SHA256 = sum
+	entry.SizeBytes = size
+	entry.Mode = mode.String()
+
+	counts, err := sqliteRowCounts(dest, t, log)
+	if err != nil {
+		return entry, err
+	}
+	entry.RowCounts = counts
+	fmt.Fprintf(log, "  %s: %d bytes, sha256 %s\n", entry.Dest, size, sum)
+	return entry, nil
+}
+
+type sqliteSource struct {
+	hostPath string
+}
+
+func resolveSQLiteSource(ctx context.Context, cfg *config.Config, client *docker.Client, t config.SQLiteTarget) (sqliteSource, error) {
+	if t.Path != "" {
+		base, err := safepath.Join(cfg.Compose.Dir, t.Path)
+		if err != nil {
+			return sqliteSource{}, fmt.Errorf("sqlite %s: %w", t.Name, err)
+		}
+		if err := safepath.RefuseSymlink(base); err != nil {
+			return sqliteSource{}, fmt.Errorf("sqlite %s: %w", t.Name, err)
+		}
+		info, err := os.Lstat(base)
+		if err != nil {
+			return sqliteSource{}, fmt.Errorf("sqlite %s: %w", t.Name, err)
+		}
+		src := base
+		if info.IsDir() {
+			joined, err := safepath.Join(base, t.File)
+			if err != nil {
+				return sqliteSource{}, fmt.Errorf("sqlite %s: %w", t.Name, err)
+			}
+			src = joined
+		}
+		if err := safepath.CheckUnder(cfg.Compose.Dir, src); err != nil {
+			return sqliteSource{}, fmt.Errorf("sqlite %s: %w", t.Name, err)
+		}
+		if err := safepath.RefuseSymlink(src); err != nil {
+			return sqliteSource{}, fmt.Errorf("sqlite %s: %w", t.Name, err)
+		}
+		return sqliteSource{hostPath: src}, nil
+	}
+
+	vol, err := client.InspectVolume(ctx, t.Volume)
+	if err != nil {
+		return sqliteSource{}, err
+	}
+	src, err := docker.VolumeFileReadable(vol.Mountpoint, t.File)
+	if err == nil {
+		return sqliteSource{hostPath: src}, nil
+	}
+	if os.IsPermission(err) {
+		return sqliteSource{}, nil
+	}
+	return sqliteSource{}, fmt.Errorf("sqlite %s: %w", t.Name, err)
+}
+
+func sqliteRowCounts(path string, t config.SQLiteTarget, log io.Writer) (map[string]int64, error) {
+	tables := config.InventoryTables(t.RequiredTables, t.InventoryTables, t.MinRows)
+	if len(tables) == 0 {
+		return nil, nil
+	}
+	counts := make(map[string]int64, len(tables))
+	for _, table := range tables {
+		n, err := sqlite.Count(path, table)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite %s count %s: %w", t.Name, table, err)
+		}
+		counts[table] = n
+		fmt.Fprintf(log, "  %s.%s: %d rows\n", t.Name, table, n)
+	}
+	return counts, nil
 }
 
 func writeBundle(cfg *config.Config, dir string) (*manifest.Bundle, []string, error) {
@@ -304,4 +479,16 @@ func copyFile(src, rel, destRoot string, secret bool, bundle *manifest.Bundle) e
 		Mode:      mode.String(),
 	})
 	return nil
+}
+
+// Source is the database operations a backup needs, satisfied by a local
+// Compose project or a host reached over SSH.
+type Source interface {
+	Password() (string, error)
+	CheckProject(ctx context.Context) error
+	PgDump(ctx context.Context, database string, password string, w io.Writer) error
+	PgDumpVersion(ctx context.Context) (string, error)
+	ServerVersion(ctx context.Context) (string, error)
+	Extensions(ctx context.Context, database string) (string, error)
+	TableCount(ctx context.Context, database, table string) (int64, error)
 }

@@ -16,8 +16,9 @@ type Snapshot struct {
 
 // Policy is the number of snapshots kept per bucket.
 type Policy struct {
-	DailyKeep  int
-	WeeklyKeep int
+	DailyKeep    int
+	WeeklyKeep   int
+	IntradayKeep int
 }
 
 // Decision is one snapshot's fate.
@@ -31,6 +32,11 @@ type Decision struct {
 // Plan returns a decision for every snapshot. Only verified snapshots are
 // eligible for pruning, the newest verified snapshot always survives, and
 // nothing is pruned when no snapshot has been verified.
+//
+// daily_keep keeps the newest verified snapshot of each UTC day.
+// weekly_keep keeps the newest verified snapshot of each ISO week.
+// intraday_keep, when greater than zero, keeps the newest N verified snapshots
+// regardless of calendar day. A snapshot survives if any enabled rule keeps it.
 func Plan(snapshots []Snapshot, p Policy, now time.Time) []Decision {
 	ordered := make([]Snapshot, len(snapshots))
 	copy(ordered, snapshots)
@@ -52,11 +58,13 @@ func Plan(snapshots []Snapshot, p Policy, now time.Time) []Decision {
 	seenDay := map[string]bool{}
 	var weeklyCandidates []Snapshot
 	seenWeek := map[string]bool{}
+	var verified []Snapshot
 
 	for _, s := range ordered {
 		if !s.Verified {
 			continue
 		}
+		verified = append(verified, s)
 		day := s.CreatedAt.UTC().Format("2006-01-02")
 		if !seenDay[day] {
 			seenDay[day] = true
@@ -69,9 +77,18 @@ func Plan(snapshots []Snapshot, p Policy, now time.Time) []Decision {
 		}
 	}
 
+	if p.IntradayKeep > 0 {
+		for i, s := range verified {
+			if i < p.IntradayKeep {
+				keep[s.ID] = "intraday retention"
+			}
+		}
+	}
 	for i, s := range dailyCandidates {
 		if i < p.DailyKeep {
-			keep[s.ID] = "daily retention"
+			if _, already := keep[s.ID]; !already {
+				keep[s.ID] = "daily retention"
+			}
 		}
 	}
 	for i, s := range weeklyCandidates {
@@ -90,7 +107,9 @@ func Plan(snapshots []Snapshot, p Policy, now time.Time) []Decision {
 		}
 	}
 	if newestVerified != "" {
-		keep[newestVerified] = "newest verified snapshot"
+		if _, already := keep[newestVerified]; !already {
+			keep[newestVerified] = "newest verified snapshot"
+		}
 	}
 
 	for _, s := range ordered {
@@ -99,9 +118,21 @@ func Plan(snapshots []Snapshot, p Policy, now time.Time) []Decision {
 			reason = "unverified snapshots are never pruned"
 			kept = true
 		}
+		if !kept {
+			reason = "outside retention"
+		}
 		bucket := "daily"
-		if reason == "weekly retention" || reason == "newest verified snapshot" {
+		switch reason {
+		case "weekly retention":
 			bucket = "weekly"
+		case "intraday retention":
+			bucket = "intraday"
+		case "newest verified snapshot":
+			bucket = "newest"
+		case "unverified snapshots are never pruned":
+			bucket = "unverified"
+		case "outside retention":
+			bucket = "prune"
 		}
 		decisions = append(decisions, Decision{
 			Snapshot: s,

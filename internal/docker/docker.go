@@ -3,8 +3,11 @@ package docker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -111,6 +114,114 @@ func (c *Client) ServerVersion(ctx context.Context) (string, error) {
 // Extensions lists installed extensions for a live database.
 func (c *Client) Extensions(ctx context.Context, database string) (string, error) {
 	return c.psql(ctx, database, "SELECT string_agg(extname || ' ' || extversion, ', ' ORDER BY extname) FROM pg_extension;")
+}
+
+// TableCount returns the live row count of a table.
+func (c *Client) TableCount(ctx context.Context, database, table string) (int64, error) {
+	got, err := c.psql(ctx, database, "SELECT count(*) FROM "+config.QuoteIdent(table)+";")
+	if err != nil {
+		return 0, fmt.Errorf("count %s.%s: %w", database, table, err)
+	}
+	var n int64
+	if _, err := fmt.Sscan(got, &n); err != nil {
+		return 0, fmt.Errorf("count %s.%s: unexpected %q", database, table, got)
+	}
+	return n, nil
+}
+
+// Volume is a Docker named volume the tool may read.
+type Volume struct {
+	Name       string
+	Mountpoint string
+	Project    string
+}
+
+// InspectVolume loads a named volume and refuses one that belongs to another
+// Compose project when the volume carries a project label.
+func (c *Client) InspectVolume(ctx context.Context, name string) (Volume, error) {
+	out, err := c.Runner.Output(ctx, runner.Command{
+		Name: "docker",
+		Args: []string{"volume", "inspect", name, "--format", "{{json .}}"},
+	})
+	if err != nil {
+		return Volume{}, fmt.Errorf("volume %s: %w", name, err)
+	}
+	var raw struct {
+		Name       string            `json:"Name"`
+		Mountpoint string            `json:"Mountpoint"`
+		Labels     map[string]string `json:"Labels"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return Volume{}, fmt.Errorf("volume %s: parse inspect: %w", name, err)
+	}
+	if raw.Name == "" {
+		raw.Name = name
+	}
+	project := ""
+	if raw.Labels != nil {
+		project = raw.Labels["com.docker.compose.project"]
+	}
+	if project != "" && project != c.Cfg.Project {
+		return Volume{}, fmt.Errorf("volume %s belongs to project %q, not %q", name, project, c.Cfg.Project)
+	}
+	return Volume{Name: raw.Name, Mountpoint: raw.Mountpoint, Project: project}, nil
+}
+
+// VolumeFileReadable reports whether the backup process can read file inside
+// the volume mountpoint without a helper container.
+func VolumeFileReadable(mountpoint, file string) (string, error) {
+	if mountpoint == "" {
+		return "", fmt.Errorf("volume mountpoint is empty")
+	}
+	src := filepath.Join(mountpoint, file)
+	rel, err := filepath.Rel(filepath.Clean(mountpoint), filepath.Clean(src))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("volume file %q escapes the mountpoint", file)
+	}
+	info, err := os.Lstat(src)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("refusing symlink %s", src)
+	}
+	f, err := os.Open(src)
+	if err != nil {
+		return "", err
+	}
+	f.Close()
+	return src, nil
+}
+
+// VacuumVolumeSQLite runs VACUUM INTO inside a helper container that mounts
+// the named volume read-only. The helper publishes no port and has no network.
+func (c *Client) VacuumVolumeSQLite(ctx context.Context, volume, file, destDir, destName string) error {
+	if c.Cfg.SQLiteHelperImage == "" || !strings.Contains(c.Cfg.SQLiteHelperImage, "@sha256:") {
+		return fmt.Errorf("sqlite_helper_image: required to copy volume %s when the mountpoint is not readable", volume)
+	}
+	if err := os.MkdirAll(destDir, 0o750); err != nil {
+		return err
+	}
+	uid := os.Getuid()
+	gid := os.Getgid()
+	src := "/src/" + filepath.ToSlash(file)
+	dst := "/dst/" + destName
+	query := "VACUUM INTO '" + strings.ReplaceAll(dst, "'", "''") + "'"
+	args := []string{
+		"run", "--rm",
+		"--network", "none",
+		"--user", fmt.Sprintf("%d:%d", uid, gid),
+		"--label", "backitup=sqlite",
+		"--label", "backitup.project=" + c.Cfg.Project,
+		"-v", volume + ":/src:ro",
+		"-v", destDir + ":/dst",
+		c.Cfg.SQLiteHelperImage,
+		"sqlite3", src, query,
+	}
+	if err := c.Runner.Run(ctx, runner.Command{Name: "docker", Args: args}); err != nil {
+		return fmt.Errorf("vacuum volume %s: %w", volume, err)
+	}
+	return nil
 }
 
 func (c *Client) psql(ctx context.Context, database, query string) (string, error) {
@@ -333,4 +444,9 @@ func (c *Client) RunContainer(ctx context.Context, args ...string) (string, erro
 		return string(out), err
 	}
 	return string(out), nil
+}
+
+// Password returns the database password from the local environment file.
+func (c *Client) Password() (string, error) {
+	return c.Cfg.PostgresPassword()
 }

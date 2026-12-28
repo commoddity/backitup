@@ -214,6 +214,46 @@ func TestRunRejectsDumpSymlink(t *testing.T) {
 	}
 }
 
+func TestRunFailsWhenRestoredCountsDifferFromDump(t *testing.T) {
+	dir := writeSnapshot(t, []manifest.Entry{{
+		Name: "app", Database: "appdb", File: "postgres/app.dump",
+		RowCounts: map[string]int64{"users": 9},
+	}})
+	cfg := testConfig()
+	fr := &fakeRunner{}
+	client := docker.New(fr, cfg)
+	client.Sleep = func(time.Duration) {}
+	var log bytes.Buffer
+	res, err := Run(context.Background(), cfg, client, dir, Options{ContainerName: "backitup-verify-mismatch"}, &log)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.OK() {
+		t.Fatal("expected a restored count mismatch to fail verify")
+	}
+	if !strings.Contains(log.String(), "dump 9 restored 3") {
+		t.Errorf("log = %q", log.String())
+	}
+}
+
+func TestRunPassesWhenRestoredCountsMatchDump(t *testing.T) {
+	dir := writeSnapshot(t, []manifest.Entry{{
+		Name: "app", Database: "appdb", File: "postgres/app.dump",
+		RowCounts: map[string]int64{"users": 3},
+	}})
+	cfg := testConfig()
+	fr := &fakeRunner{}
+	client := docker.New(fr, cfg)
+	client.Sleep = func(time.Duration) {}
+	res, err := Run(context.Background(), cfg, client, dir, Options{ContainerName: "backitup-verify-match"}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !res.OK() {
+		t.Fatalf("matching counts failed: %+v", res)
+	}
+}
+
 func TestOKRequiresSuccessfulStatus(t *testing.T) {
 	if (Result{Failures: 0, Status: manifest.StatusFailed}).OK() {
 		t.Fatal("failed status reported ok")

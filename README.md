@@ -15,7 +15,7 @@
 </h1>
 
 <p align="center">
-  <em>Back up, verify and restore Postgres databases that run inside a Docker Compose stack.</em>
+  <em>Back up, verify and restore Postgres databases and SQLite volumes that run inside a Docker Compose stack.</em>
 </p>
 
 <p align="center">
@@ -34,9 +34,9 @@
 
 ## 📖 About backitup
 
-backitup is a small Go binary for Compose Postgres stacks. It dumps each configured database with `pg_dump -Fc`, copies an optional file bundle, writes a checksummed `manifest.json`, then proves the snapshot restores into a throwaway container before the snapshot counts as good.
+backitup is a small Go binary for Compose Postgres stacks. It dumps each configured database with `pg_dump -Fc`, copies optional SQLite databases and a file bundle, writes a checksummed `manifest.json`, then proves the snapshot restores before the snapshot counts as good.
 
-One static binary, no runtime dependencies. A YAML file names the Compose project, the databases, the files that belong with them, and where snapshots live.
+A YAML file names the Compose project, the databases, any SQLite volumes, the files that belong with them, and where snapshots live.
 
 ---
 
@@ -70,6 +70,7 @@ A snapshot lands under the configured `storage.snapshots_dir`, as a UTC-stamped 
 backup/data/snapshots/<UTC-stamp>/
   manifest.json
   postgres/<target>.dump
+  sqlite/<name>.db         # optional consistent SQLite copy
   config/                  # optional file bundle
 ```
 
@@ -81,13 +82,33 @@ backitup verify  --config backitup.yaml            # newest snapshot
 backitup list    --config backitup.yaml
 backitup status  --config backitup.yaml
 backitup prune   --config backitup.yaml
-backitup restore --config backitup.yaml --snapshot 20260102T030405Z --target-db scratch_check
+backitup restore --config backitup.yaml --snapshot 20260102T030405Z --target-db scratch_check --sqlite-dest /tmp/sqlite-scratch
+backitup status --config backitup.yaml --check --max-age 14h
 ```
 
-- **`backup`** dumps each target, writes the bundle, then verifies unless `--skip-verify` is set. A skipped verify leaves the snapshot unverified.
-- **`verify`** re-proves an existing snapshot: integrity, a disposable container, a restore of every dump, and the configured smoke queries. The snapshot must contain every configured target.
-- **`restore`** plans by default. A write requires `--target-db NAME` and always goes into a scratch database. One selected target restores into `NAME`; several targets restore into `NAME_<target>`. An existing scratch database is replaced. The tool refuses a live database name.
-- **`prune`** keeps N daily and M weekly snapshots. Unverified snapshots are never pruned, and the newest verified snapshot always survives.
+- **`backup`** dumps each target, copies configured SQLite databases with `VACUUM INTO`, writes the bundle, then verifies unless `--skip-verify` is set. A skipped verify leaves the snapshot unverified. Dump-time row counts are written to the manifest and the log.
+- **`verify`** re-proves an existing snapshot: integrity, a disposable container, a restore of every dump, dump-time row-count comparison, SQLite open and checks, and the configured smoke queries. The snapshot must contain every configured target.
+- **`restore`** plans by default. A Postgres write requires `--target-db NAME` and always goes into a scratch database. One selected target restores into `NAME`; several targets restore into `NAME_<target>`. An existing scratch database is replaced. The tool refuses a live database name. SQLite writes require `--sqlite-dest DIR` and never overwrite a live volume or bind path.
+- **`prune`** keeps snapshots by daily, weekly, and optional intra-day rules. Unverified snapshots are never pruned, and the newest verified snapshot always survives. `--dry-run` prints the decision and the rule for every snapshot.
+- **`status --check`** exits 0 only when the last backup succeeded, its snapshot is verified, and it is newer than `--max-age`. It reads `status.json` and the snapshot manifest and does not start Docker.
+
+## 🌐 Backing up a remote stack
+
+Set `remote.host` to run everything from the machine that keeps the snapshots. backitup opens an SSH connection, runs `pg_dump` and the row-count queries inside the remote Compose project, streams the dump into the local snapshot, and verifies it in a throwaway container here. The remote host needs Docker and SSH; it needs no backitup binary, config, verify container or snapshot directory, so a verify never competes with the live service.
+
+```yaml
+remote:
+  host: prod-host          # an ssh alias, or user@host
+  dir: /srv/app            # Compose project directory there
+  identity: ~/.ssh/key     # optional; empty uses the ssh config
+  env_file: .env           # holds the database password
+  db_service: db
+  postgres_user: app
+  password_env: POSTGRES_PASSWORD
+  ssh_port: 22
+```
+
+`compose:` is ignored when `remote:` is set. SQLite targets need a local Compose project and are refused in remote mode. Prune, restore and verify all run here against the local snapshot.
 
 ## 🔄 How it works
 
@@ -174,21 +195,35 @@ See [`example.yaml`](example.yaml). The fields that matter:
 | `compose.dir` | Directory holding the Compose file and env file. |
 | `compose.db_service` | The service that runs Postgres. |
 | `compose.password_env` | Env var holding the Postgres password. |
-| `targets[]` | One entry per database: name, database, dump file, required extensions and tables, row floors, smoke SQL. |
+| `remote` | Optional SSH host instead of a local stack: `host`, `dir`, `identity`, `env_file`, `db_service`, `postgres_user`, `password_env`, `ssh_port`. Dumps stream down over SSH and verify runs here. |
+| `targets[]` | One entry per database: name, database, dump file, required extensions and tables, optional inventory tables, row floors, smoke SQL, optional count tolerance. |
+| `sqlite[]` | One entry per SQLite database: name, `volume` or `path`, file, destination, required tables, row floors, smoke SQL. Copies default to secret mode 0600. |
+| `sqlite_helper_image` | Digest-pinned image with `sqlite3` on `PATH`. Needed only when a named volume mountpoint is not readable by the backup user. |
 | `bundle` | Files and secrets stored beside the dumps. Secrets land mode 0600 and are never logged. |
 | `verify.image` | Digest-pinned image for the throwaway container. Pin it to the same digest the live stack runs so extensions match. |
 | `storage` | Where snapshots, `status.json` and the log live. |
-| `retention` | Daily and weekly snapshot counts. |
+| `retention` | `daily_keep` keeps the newest verified snapshot of each UTC day. `weekly_keep` keeps the newest verified snapshot of each ISO week. `intraday_keep` keeps the newest N verified snapshots. A snapshot survives if any enabled rule keeps it. |
+| `alert.on_failure` | Command run when a backup or verify fails. Receives `BACKITUP_RESULT` and `BACKITUP_DETAIL` in its environment; a non-zero exit is ignored. |
 
 ## 🛡️ Safety properties
 
-- A snapshot only counts as verified when every configured target is present, every dump restored, and every check passed; a failed verify exits non-zero. `--skip-verify` records the snapshot as unverified.
+- A snapshot only counts as verified when every configured target is present, every dump restored, restored row counts match the dump-time counts, every SQLite copy opens and passes its checks, and every other check passed; a failed verify exits non-zero. `--skip-verify` records the snapshot as unverified.
 - The verify container is created with `--rm` and `--network none`, publishes no port and mounts no volume, so it cannot reach live data. Restored databases are dropped before the run returns. The container is removed even when verification fails, unless `--keep-container` is set; that flag still drops the restored databases first.
-- `restore` refuses to write into a live database. Pass `--target-db` to restore into a scratch database, inspect it, then swap deliberately. A second restore into the same scratch name replaces that scratch database.
-- Snapshot, bundle, and restore paths stay inside their intended directories. Symlinks are refused on dump, bundle, checksum, and extract paths, including extract destinations. Database passwords are passed through the environment, not the process argument list.
+- `restore` refuses to write into a live database. Pass `--target-db` to restore into a scratch database, inspect it, then swap deliberately. A second restore into the same scratch name replaces that scratch database. SQLite restore refuses a live volume or bind path and writes only to `--sqlite-dest`.
+- Snapshot, bundle, SQLite, and restore paths stay inside their intended directories. Absolute host paths and `..` escapes are refused. Symlinks are refused on dump, bundle, SQLite, checksum, and extract paths, including extract destinations. Database passwords are passed through the environment, not the process argument list.
 - Smoke SQL must be a single read-only `SELECT` or `WITH` query. Verify runs those checks in a read-only transaction.
 - `status.json` and the manifest are replaced atomically, so a crash leaves the previous good copy in place.
-- The tool never uploads anything. Copy the snapshot directory with whatever off-host process you already run.
+- The tool never uploads anything. Copy the snapshot directory with whatever off-host process you already run. `storage.archive` is rejected so a config cannot imply an offsite copy.
+
+## Retention
+
+0.1.1 kept the newest verified snapshot of each UTC day. With backups at 08:00 and 20:00, the morning restore point is pruned when the evening run succeeds. That daily-bucket rule is still the default.
+
+Set `retention.intraday_keep` to keep intra-day restore points. For twice-daily backups, `intraday_keep: 14` keeps seven days of morning and evening snapshots. `weekly_keep` still keeps older weekly restore points. A snapshot survives if any enabled rule keeps it.
+
+## Status
+
+`status.json` records `last_backup` and `last_run`. A later `verify`, `restore`, or `prune` updates `last_run` and leaves `last_backup` in place. `backitup status --check --max-age 14h` is the timer and monitor probe.
 
 ## 🧭 Design notes
 
@@ -218,9 +253,10 @@ internal/backup/         snapshot writer
 internal/verify/         throwaway-container restore proof
 internal/restore/        restore plans and scratch restores
 internal/config/         YAML config
-internal/retention/      daily and weekly keep policy
+internal/retention/      daily, weekly, and intra-day keep policy
 internal/manifest/       checksums and snapshot index
-internal/status/         last-run status file
+internal/status/         last-backup and last-run status file
+internal/sqlite/         consistent SQLite copy and checks
 internal/docker/         Compose and container commands
 internal/runner/         process runner
 internal/safepath/       path confinement

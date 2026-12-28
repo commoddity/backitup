@@ -110,6 +110,10 @@ func TestStatusAndList(t *testing.T) {
 	if !strings.Contains(stdout.String(), "unverified") {
 		t.Errorf("status = %q", stdout.String())
 	}
+	stdout.Reset()
+	if err := runStatus([]string{"--config", cfgPath, "--check"}, &stdout); err == nil {
+		t.Fatal("expected --check to fail for an unverified backup")
+	}
 
 	snap := filepath.Join(root, "snaps", "20260102T030405Z")
 	if err := os.MkdirAll(snap, 0o750); err != nil {
